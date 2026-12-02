@@ -51,12 +51,14 @@ import {
   Flame,
   ShieldAlert,
   Bell,
-  Copy
+  Copy,
+  CalendarX2
 } from 'lucide-react';
 import { SubmissionRecord, ApplicationStatus, EpaiGrade, GOWA_DISTRICTS, OfficerSession, UploadedFileInfo, OfficerAccount } from '../types';
 import { 
   formatIndoDate, 
   isCurrentMonthSubmission, 
+  isPastMonthSubmission,
   getCurrentMonthYear, 
   getSubmissionMonthYear, 
   INDONESIAN_MONTHS,
@@ -95,6 +97,7 @@ import { DocumentViewerModal } from './DocumentViewerModal';
 import { GoogleDriveIntegrationModal } from './GoogleDriveIntegrationModal';
 import { GoogleDriveSyncImportModal } from './GoogleDriveSyncImportModal';
 import { SupabaseIntegrationModal } from './SupabaseIntegrationModal';
+import { DeletePastSubmissionsModal } from './DeletePastSubmissionsModal';
 import { isSupabaseConfigured, onSupabaseConfigChange, loadSupabaseConfigFromCloud } from '../lib/supabase';
 
 interface VerificationAdminProps {
@@ -255,6 +258,7 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
   const [isGoogleDriveModalOpen, setIsGoogleDriveModalOpen] = useState(false);
   const [isSyncImportModalOpen, setIsSyncImportModalOpen] = useState(false);
   const [isSupabaseModalOpen, setIsSupabaseModalOpen] = useState(false);
+  const [isDeletePastModalOpen, setIsDeletePastModalOpen] = useState(false);
   const [isGasConfigured, setIsGasConfigured] = useState(false);
   const [isSupabaseReady, setIsSupabaseReady] = useState<boolean>(() => isSupabaseConfigured());
 
@@ -730,6 +734,9 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
     s.status !== 'REVIEW' &&
     s.status !== 'REVISION_NEEDED'
   );
+  const pastMonthsCount = safeSubmissions.filter(
+    s => s && s.id && isPastMonthSubmission(s.submittedAt)
+  ).length;
 
   // Mendapatkan daftar tahun yang ada pada riwayat layanan
   const historyAvailableYears = Array.from(new Set(
@@ -1086,6 +1093,24 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
                       type="button"
                       onClick={() => {
                         setIsMoreToolsOpen(false);
+                        setIsDeletePastModalOpen(true);
+                      }}
+                      className="w-full px-3.5 py-2 text-left hover:bg-rose-50 text-rose-700 flex items-center justify-between gap-2 font-semibold transition-colors"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <CalendarX2 className="w-4 h-4 text-rose-600" />
+                        <span>Hapus Bulan Lalu / Lewat</span>
+                      </span>
+                      {pastMonthsCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[9px] font-bold">
+                          {pastMonthsCount}
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMoreToolsOpen(false);
                         handlePurgeAllSubmissions();
                       }}
                       className="w-full px-3.5 py-2 text-left hover:bg-rose-50 text-rose-700 flex items-center gap-2.5 font-medium transition-colors"
@@ -1431,7 +1456,18 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
             </button>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 flex-wrap">
+            {(pastMonthsCount > 0 || activeViewTab === 'HISTORY') && (
+              <button
+                type="button"
+                onClick={() => setIsDeletePastModalOpen(true)}
+                className="px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1.5 border bg-rose-50 hover:bg-rose-100 border-rose-200 text-rose-800 transition-all cursor-pointer shadow-2xs"
+                title="Hapus permohonan dari bulan lalu atau bulan yang sudah lewat"
+              >
+                <CalendarX2 className="w-3.5 h-3.5 text-rose-600" />
+                <span>Hapus Bulan Lalu / Lewat ({pastMonthsCount})</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setIsPrivacyMasked(!isPrivacyMasked)}
@@ -3045,6 +3081,21 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
           </div>
         </div>
       )}
+
+      {/* Modal Hapus Permohonan Bulan Lalu / Sudah Lewat */}
+      <DeletePastSubmissionsModal
+        isOpen={isDeletePastModalOpen}
+        onClose={() => setIsDeletePastModalOpen(false)}
+        submissions={safeSubmissions}
+        onDeleted={(deletedCount, scopeLabel) => {
+          setRawDbSubmissions(getStoredRawDbSubmissions());
+          onRefreshSubmissions();
+          setSyncStatusNotice(
+            `Berhasil menghapus ${deletedCount} permohonan pada periode ${scopeLabel} dari sistem, Supabase, dan Cloud Firestore.`
+          );
+          setTimeout(() => setSyncStatusNotice(''), 6000);
+        }}
+      />
 
       {/* Floating Notice */}
       {attachNotice && (

@@ -252,12 +252,22 @@ export async function deleteSubmissionFromSupabase(id: string): Promise<boolean>
 export async function deleteSubmissionsBatchFromSupabase(ids: string[]): Promise<boolean> {
   const client = getSupabaseClient();
   if (!client || ids.length === 0) return false;
-  try {
-    const { error } = await client.from('submissions').delete().in('id', ids);
-    return !error;
-  } catch {
-    return false;
+  let allOk = true;
+  const chunkSize = 100;
+  for (let i = 0; i < ids.length; i += chunkSize) {
+    const slice = ids.slice(i, i + chunkSize);
+    try {
+      const { error } = await client.from('submissions').delete().in('id', slice);
+      if (error) {
+        console.warn('Supabase batch delete notice:', error.message);
+        allOk = false;
+      }
+    } catch (err) {
+      console.warn('Supabase batch delete exception:', err);
+      allOk = false;
+    }
   }
+  return allOk;
 }
 
 export async function upsertSurveyToSupabase(survey: SurveyRecord): Promise<boolean> {

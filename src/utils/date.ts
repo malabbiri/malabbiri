@@ -105,6 +105,54 @@ export function formatIndoMonthYear(dateString?: string | null): string {
   return my.label;
 }
 
+export function getPreviousMonthYear(): { month: number; year: number; monthName: string; label: string } {
+  const now = new Date();
+  let month = now.getMonth() - 1;
+  let year = now.getFullYear();
+  if (month < 0) {
+    month = 11;
+    year -= 1;
+  }
+  const monthName = INDONESIAN_MONTHS[month] || '';
+  return {
+    month,
+    year,
+    monthName,
+    label: `${monthName} ${year}`
+  };
+}
+
+export function isPastMonthSubmission(dateString?: string | null): boolean {
+  if (!dateString) return false;
+  try {
+    const d = parseDateSafe(dateString);
+    if (isNaN(d.getTime()) || d.getTime() === 0) return false;
+    const now = new Date();
+    const y = d.getFullYear();
+    const m = d.getMonth();
+    const curY = now.getFullYear();
+    const curM = now.getMonth();
+    return y < curY || (y === curY && m < curM);
+  } catch {
+    return false;
+  }
+}
+
+export function isSpecificMonthYearSubmission(
+  dateString: string | undefined | null,
+  month: number,
+  year: number
+): boolean {
+  if (!dateString) return false;
+  try {
+    const d = parseDateSafe(dateString);
+    if (isNaN(d.getTime()) || d.getTime() === 0) return false;
+    return d.getFullYear() === year && d.getMonth() === month;
+  } catch {
+    return false;
+  }
+}
+
 export function formatShortDate(dateString?: string | null): string {
   if (!dateString) return '-';
   try {

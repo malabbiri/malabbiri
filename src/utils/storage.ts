@@ -7,7 +7,8 @@ import {
   onSnapshot, 
   query, 
   orderBy, 
-  deleteDoc 
+  deleteDoc,
+  writeBatch
 } from 'firebase/firestore';
 import { db, OperationType, handleFirestoreError } from '../lib/firebase';
 import { SubmissionRecord, SurveyRecord, ApplicationStatus, UploadedFileInfo } from '../types';
@@ -33,6 +34,54 @@ import {
 
 const SUBMISSIONS_KEY = 'malabbiri_submissions_v3';
 const SURVEYS_KEY = 'malabbiri_surveys_v3';
+const DELETED_IDS_KEY = 'malabbiri_deleted_ids_v1';
+
+function getDeletedSubmissionIds(): Set<string> {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = localStorage.getItem(DELETED_IDS_KEY);
+      if (raw) {
+        const arr = JSON.parse(raw);
+        if (Array.isArray(arr)) {
+          return new Set(arr.map((id) => String(id).toUpperCase()));
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return new Set<string>();
+}
+
+function markSubmissionIdsDeleted(ids: string[]): void {
+  if (!ids || ids.length === 0) return;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const set = getDeletedSubmissionIds();
+      ids.forEach((id) => {
+        if (id) set.add(id.toUpperCase());
+      });
+      const bounded = Array.from(set).slice(-5000);
+      localStorage.setItem(DELETED_IDS_KEY, JSON.stringify(bounded));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function unmarkSubmissionIdDeleted(id: string): void {
+  if (!id) return;
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const set = getDeletedSubmissionIds();
+      if (set.delete(id.toUpperCase())) {
+        localStorage.setItem(DELETED_IDS_KEY, JSON.stringify(Array.from(set)));
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
 
 export function isTimestampOrDateString(str?: string): boolean {
   if (!str) return false;
@@ -717,7 +766,9 @@ function bindSupabaseRealtimeChannel() {
     () => {
       fetchSubmissionsFromSupabase().then((supaList) => {
         if (supaList.length > 0) {
-          const combined = mergeSubmissionLists(cachedSubmissions, supaList);
+          const deletedIds = getDeletedSubmissionIds();
+          const filteredSupa = supaList.filter((s) => s?.id && !deletedIds.has(s.id.toUpperCase()));
+          const combined = mergeSubmissionLists(cachedSubmissions, filteredSupa);
           persistLightLocalCache(combined);
         }
       }).catch(() => {});
@@ -755,7 +806,9 @@ export function initFirestoreSync() {
       bindSupabaseRealtimeChannel();
       fetchSubmissionsFromSupabase().then((supaList) => {
         if (supaList.length > 0) {
-          const combined = mergeSubmissionLists(cachedSubmissions, supaList);
+          const deletedIds = getDeletedSubmissionIds();
+          const filteredSupa = supaList.filter((s) => s?.id && !deletedIds.has(s.id.toUpperCase()));
+          const combined = mergeSubmissionLists(cachedSubmissions, filteredSupa);
           persistLightLocalCache(combined);
         }
       }).catch(() => {});
@@ -767,7 +820,9 @@ export function initFirestoreSync() {
       bindSupabaseRealtimeChannel();
       fetchSubmissionsFromSupabase().then((supaList) => {
         if (supaList.length > 0) {
-          const combined = mergeSubmissionLists(cachedSubmissions, supaList);
+          const deletedIds = getDeletedSubmissionIds();
+          const filteredSupa = supaList.filter((s) => s?.id && !deletedIds.has(s.id.toUpperCase()));
+          const combined = mergeSubmissionLists(cachedSubmissions, filteredSupa);
           persistLightLocalCache(combined);
         }
       }).catch(() => {});
@@ -783,9 +838,13 @@ export function initFirestoreSync() {
     onSnapshot(
       qSubmissions,
       (snapshot) => {
+        const deletedIds = getDeletedSubmissionIds();
         const remoteList: SubmissionRecord[] = [];
         snapshot.forEach((d) => {
-          remoteList.push(d.data() as SubmissionRecord);
+          const item = d.data() as SubmissionRecord;
+          if (item?.id && !deletedIds.has(item.id.toUpperCase())) {
+            remoteList.push(item);
+          }
         });
 
         // Preserve local file dataUrls when remote Firestore snapshot omits them
@@ -926,7 +985,10 @@ export async function fetchSubmissionsDirectFromCloud(): Promise<SubmissionRecor
         : [];
 
     if (firestoreList.length > 0 || supabaseList.length > 0) {
-      const mergedRemote = mergeSubmissionLists(firestoreList, supabaseList);
+      const deletedIds = getDeletedSubmissionIds();
+      const filteredFirestore = firestoreList.filter((s) => s?.id && !deletedIds.has(s.id.toUpperCase()));
+      const filteredSupabase = supabaseList.filter((s) => s?.id && !deletedIds.has(s.id.toUpperCase()));
+      const mergedRemote = mergeSubmissionLists(filteredFirestore, filteredSupabase);
       const finalMerged = mergeSubmissionLists(cachedSubmissions, mergedRemote);
       persistLightLocalCache(finalMerged);
       return finalMerged;
@@ -1027,6 +1089,7 @@ export async function createNewSubmission(
   }
 
   // 2. Optimistically update local cache and notify immediately
+  unmarkSubmissionIdDeleted(id);
   const updated = [submission, ...cachedSubmissions.filter((item) => item.id.toUpperCase() !== id.toUpperCase())];
   saveSubmissions(updated);
 
@@ -1075,8 +1138,13 @@ export async function syncSubmissionRecordToCloud(submission: SubmissionRecord):
 }
 
 export async function deleteSubmission(id: string): Promise<boolean> {
-  cachedSubmissions = cachedSubmissions.filter((item) => item.id.toUpperCase() !== id.toUpperCase());
+  const upperId = id.toUpperCase();
+  markSubmissionIdsDeleted([id]);
+  cachedSubmissions = cachedSubmissions.filter((item) => item.id.toUpperCase() !== upperId);
   saveSubmissions([...cachedSubmissions]);
+  if (cachedRawDbSubmissions.length > 0) {
+    saveRawDbSubmissions(cachedRawDbSubmissions.filter((item) => item.id.toUpperCase() !== upperId));
+  }
 
   // Delete from Supabase & Firestore
   await Promise.allSettled([
@@ -1304,6 +1372,7 @@ export async function importOrSyncSubmissions(
     return { added: 0, updated: 0, total: cachedSubmissions.length };
   }
 
+  const deletedIds = getDeletedSubmissionIds();
   let added = 0;
   let updated = 0;
   const currentMap = new Map<string, SubmissionRecord>();
@@ -1313,6 +1382,7 @@ export async function importOrSyncSubmissions(
 
   for (const rawItem of incomingSubmissions) {
     if (!rawItem.id) continue;
+    if (deletedIds.has(rawItem.id.toUpperCase())) continue;
     const item = repairSubmissionFields(rawItem);
     let key = item.id.toUpperCase();
     let existing = currentMap.get(key);
@@ -1674,26 +1744,46 @@ export async function removeAllFilesFromSubmission(
 }
 
 /**
- * Menghapus banyak permohonan sekaligus (bulk delete yang ditandai)
+ * Menghapus banyak permohonan sekaligus (bulk delete / hapus permohonan bulan lalu atau lewat)
  */
 export async function deleteMultipleSubmissions(ids: string[]): Promise<boolean> {
   if (!ids || ids.length === 0) return true;
-  const upperIds = new Set(ids.map(id => id.toUpperCase()));
+  const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+  const upperIds = new Set(uniqueIds.map(id => id.toUpperCase()));
+
+  markSubmissionIdsDeleted(uniqueIds);
   cachedSubmissions = cachedSubmissions.filter((item) => !upperIds.has(item.id.toUpperCase()));
   saveSubmissions([...cachedSubmissions]);
+  if (cachedRawDbSubmissions.length > 0) {
+    saveRawDbSubmissions(cachedRawDbSubmissions.filter((item) => !upperIds.has(item.id.toUpperCase())));
+  }
   notifySubmissionsListeners();
 
-  // Hapus dari Supabase & Firestore
-  if (isSupabaseConfigured()) {
-    deleteSubmissionsBatchFromSupabase(ids).catch(() => {});
-  }
-  for (const id of ids) {
-    try {
-      await deleteDoc(doc(db, 'submissions', id));
-    } catch (err) {
-      console.error('Failed to delete submission from Firestore:', err);
+  // Hapus dari Supabase & Firestore secara paralel dan ter-chunk (aman untuk ratusan data)
+  const supabasePromise = isSupabaseConfigured()
+    ? deleteSubmissionsBatchFromSupabase(uniqueIds).catch((err) => {
+        console.warn('Supabase batch delete warning:', err);
+        return false;
+      })
+    : Promise.resolve(false);
+
+  const firestorePromise = (async () => {
+    const chunkSize = 400;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const slice = uniqueIds.slice(i, i + chunkSize);
+      try {
+        const batch = writeBatch(db);
+        slice.forEach((id) => {
+          batch.delete(doc(db, 'submissions', id));
+        });
+        await batch.commit();
+      } catch (err) {
+        console.warn('Firestore batch delete warning:', err);
+      }
     }
-  }
+  })();
+
+  await Promise.allSettled([supabasePromise, firestorePromise]);
   return true;
 }
 
