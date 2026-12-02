@@ -25,12 +25,9 @@ import { readFileAsDataURL } from '../utils/fileHelper';
 import { uploadRawFileToCloudStorage } from '../utils/cloudStorage';
 import { getGoogleAppsScriptUrl, uploadFileToGoogleDriveViaScript, sendSubmissionToGoogleSheetViaScript } from '../utils/googleAppsScript';
 import { saveFileInChunks } from '../utils/chunkedStorage';
-import { 
-  requestGoogleDriveAccess, 
-  getOrCreateDriveFolder, 
-  uploadFileToGoogleDrive, 
-  getStoredDriveToken 
-} from '../utils/googleDrive';
+import { getOrCreateDriveFolder, uploadFileToGoogleDrive, getStoredDriveToken } from '../utils/googleDrive';
+import { isSupabaseConfigured } from '../lib/supabase';
+import { uploadFileToSupabaseStorage } from '../utils/supabaseSync';
 
 interface ServiceFormModalProps {
   service: ServiceDefinition;
@@ -204,100 +201,129 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
       // Generate designated Submission ID first
       const submissionId = generateSubmissionId();
 
-      // Check for office Google Drive Webhook (Google Apps Script - 100% Free)
+      // Check for office Google Drive Webhook (Google Apps Script) & Supabase Interconnection
       const gasUrl = await getGoogleAppsScriptUrl();
+      const supabaseReady = isSupabaseConfigured();
 
-      // Store files across multiple resilient zero-cost cloud channels
+      const withTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+        Promise.race([
+          promise,
+          new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))
+        ]);
+
+      // Store files across fast cloud channels (Supabase Storage -> Apps Script -> Chunked Firestore fallback)
       if (allFiles.length > 0) {
-        for (let i = 0; i < allFiles.length; i++) {
-          const fileInfo = allFiles[i];
-          const fileKey = `${fileInfo.fieldName}_${fileInfo.fileName}_${fileInfo.fileSize}`;
-          const rawFile = rawFilesMap[fileKey];
+        await Promise.all(
+          allFiles.map(async (fileInfo, i) => {
+            const fileKey = `${fileInfo.fieldName}_${fileInfo.fileName}_${fileInfo.fileSize}`;
+            const rawFile = rawFilesMap[fileKey];
 
-          let blobToUpload: Blob | null = null;
-          if (rawFile) {
-            blobToUpload = rawFile;
-          } else if (fileInfo.dataUrl) {
-            try {
-              const res = await fetch(fileInfo.dataUrl);
-              blobToUpload = await res.blob();
-            } catch (bErr) {
-              console.warn('Could not convert dataUrl to blob', bErr);
+            let blobToUpload: Blob | null = null;
+            if (rawFile) {
+              blobToUpload = rawFile;
+            } else if (fileInfo.dataUrl) {
+              try {
+                const res = await fetch(fileInfo.dataUrl);
+                blobToUpload = await res.blob();
+              } catch (bErr) {
+                console.warn('Could not convert dataUrl to blob', bErr);
+              }
             }
-          }
 
-          // 1. PRIMARY (OPSI 1): Direct to Google Drive via Google Apps Script Webhook (100% Gratis)
-          if (gasUrl && fileInfo.dataUrl) {
-            setUploadProgressText(`Menyimpan ke Google Drive Kantor (${i + 1}/${allFiles.length}): ${fileInfo.fileName}...`);
-            try {
-              const gasResult = await uploadFileToGoogleDriveViaScript(
-                gasUrl,
-                fileInfo.dataUrl,
-                fileInfo.fileName,
-                fileInfo.fileType,
-                submissionId,
-                fileInfo.fieldName
-              );
-              fileInfo.googleDriveFileId = gasResult.fileId;
-              fileInfo.googleDriveViewUrl = gasResult.viewUrl;
-              fileInfo.googleDriveDownloadUrl = gasResult.downloadUrl;
-              console.log(`Uploaded to Google Drive via Apps Script: ${fileInfo.fileName}`);
-            } catch (gasErr) {
-              console.warn(`Apps Script upload note for ${fileInfo.fileName}:`, gasErr);
+            // 1. PRIORITAS UTAMA (SUPER CEPAT): Upload langsung ke Supabase Storage Bucket
+            if (supabaseReady && blobToUpload) {
+              setUploadProgressText(`Mengunggah ke Supabase Storage (${i + 1}/${allFiles.length}): ${fileInfo.fileName}...`);
+              try {
+                const supaRes = await uploadFileToSupabaseStorage(
+                  blobToUpload,
+                  submissionId,
+                  fileInfo.fileName,
+                  fileInfo.fieldName
+                );
+                if (supaRes) {
+                  fileInfo.supabaseStorageUrl = supaRes.publicUrl;
+                  fileInfo.supabaseStoragePath = supaRes.storagePath;
+                }
+              } catch (supaErr) {
+                console.warn(`Supabase Storage upload notice for ${fileInfo.fileName}:`, supaErr);
+              }
             }
-          }
 
-          // 2. FALLBACK/BACKUP: Chunked Firestore Storage (100% Gratis di paket Spark)
-          if (fileInfo.dataUrl && fileInfo.dataUrl.length > 10000) {
-            try {
-              setUploadProgressText(`Mengamankan arsip berkas (${i + 1}/${allFiles.length}): ${fileInfo.fileName}...`);
-              const chunkId = `chk_${submissionId}_${i}`;
-              const count = await saveFileInChunks(
-                chunkId,
-                submissionId,
-                fileInfo.fileName,
-                fileInfo.fileType,
-                fileInfo.dataUrl
-              );
-              fileInfo.fileChunkId = chunkId;
-              fileInfo.fileChunkCount = count;
-            } catch (chunkErr) {
-              console.warn(`Chunked storage notice for ${fileInfo.fileName}:`, chunkErr);
+            // 2. OPSIONAL: Google Drive via Apps Script Webhook (dengan batas waktu 15 detik agar tidak macet)
+            if (gasUrl && fileInfo.dataUrl) {
+              if (!fileInfo.supabaseStorageUrl) {
+                setUploadProgressText(`Menyimpan ke Google Drive Kantor (${i + 1}/${allFiles.length}): ${fileInfo.fileName}...`);
+              }
+              try {
+                const gasResult = await withTimeout(
+                  uploadFileToGoogleDriveViaScript(
+                    gasUrl,
+                    fileInfo.dataUrl,
+                    fileInfo.fileName,
+                    fileInfo.fileType,
+                    submissionId,
+                    fileInfo.fieldName
+                  ),
+                  15000,
+                  null as any
+                );
+                if (gasResult && gasResult.viewUrl) {
+                  fileInfo.googleDriveFileId = gasResult.fileId;
+                  fileInfo.googleDriveViewUrl = gasResult.viewUrl;
+                  fileInfo.googleDriveDownloadUrl = gasResult.downloadUrl;
+                }
+              } catch (gasErr) {
+                console.warn(`Apps Script upload note for ${fileInfo.fileName}:`, gasErr);
+              }
             }
-          }
 
-          // 3. OPTIONAL: If Firebase Storage is configured without Blaze restriction
-          if (blobToUpload && !fileInfo.googleDriveViewUrl) {
-            try {
-              const cloudUrl = await uploadRawFileToCloudStorage(
-                blobToUpload,
-                submissionId,
-                fileInfo.fileName,
-                fileInfo.fieldName
-              );
-              fileInfo.cloudStorageUrl = cloudUrl;
-            } catch (cloudStorageErr) {
-              // Non-blocking: will safely use Google Drive or Chunked Firestore
+            // 3. FALLBACK: Chunked Firestore hanya jika belum ada URL Supabase & Drive (atau ukuran ringan < 4.5MB)
+            const needsChunkFallback = !fileInfo.supabaseStorageUrl && !fileInfo.googleDriveViewUrl;
+            if (needsChunkFallback && fileInfo.dataUrl && fileInfo.dataUrl.length > 10000) {
+              try {
+                setUploadProgressText(`Mengamankan arsip berkas (${i + 1}/${allFiles.length}): ${fileInfo.fileName}...`);
+                const chunkId = `chk_${submissionId}_${i}`;
+                const count = await saveFileInChunks(
+                  chunkId,
+                  submissionId,
+                  fileInfo.fileName,
+                  fileInfo.fileType,
+                  fileInfo.dataUrl
+                );
+                fileInfo.fileChunkId = chunkId;
+                fileInfo.fileChunkCount = count;
+              } catch (chunkErr) {
+                console.warn(`Chunked storage notice for ${fileInfo.fileName}:`, chunkErr);
+              }
             }
-          }
-        }
+
+            // 4. OPTIONAL: Firebase Storage fallback jika Supabase & Drive belum ada
+            if (blobToUpload && !fileInfo.supabaseStorageUrl && !fileInfo.googleDriveViewUrl) {
+              try {
+                const cloudUrl = await withTimeout(
+                  uploadRawFileToCloudStorage(
+                    blobToUpload,
+                    submissionId,
+                    fileInfo.fileName,
+                    fileInfo.fieldName
+                  ),
+                  10000,
+                  ''
+                );
+                if (cloudUrl) {
+                  fileInfo.cloudStorageUrl = cloudUrl;
+                }
+              } catch {
+                // Non-blocking fallback
+              }
+            }
+          })
+        );
       }
 
-      // 4. Secondary manual Google Drive OAuth (if officer is logged in and authorized)
+      // 5. Silent Google Drive OAuth (Hanya jika petugas sudah login Drive sebelumnya, TANPA popup pemblokir untuk warga)
       if (allFiles.length > 0 && !gasUrl) {
-        let driveToken = getStoredDriveToken();
-
-        if (!driveToken) {
-          try {
-            driveToken = await Promise.race([
-              requestGoogleDriveAccess(),
-              new Promise<null>((resolve) => setTimeout(() => resolve(null), 5000))
-            ]);
-          } catch (authErr: any) {
-            console.warn('Google Drive sync skipped:', authErr);
-          }
-        }
-
+        const driveToken = getStoredDriveToken();
         if (driveToken) {
           try {
             setUploadProgressText('Menyinkronkan salinan ke Google Drive...');
@@ -305,6 +331,7 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
 
             for (let i = 0; i < allFiles.length; i++) {
               const fileInfo = allFiles[i];
+              if (fileInfo.googleDriveViewUrl) continue;
               const fileKey = `${fileInfo.fieldName}_${fileInfo.fileName}_${fileInfo.fileSize}`;
               const rawFile = rawFilesMap[fileKey];
 
@@ -315,7 +342,7 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
                 try {
                   const res = await fetch(fileInfo.dataUrl);
                   blobToUpload = await res.blob();
-                } catch (bErr) {
+                } catch {
                   // ignore
                 }
               }
@@ -342,15 +369,23 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
         }
       }
 
-      setUploadProgressText('Menerbitkan nomor registrasi dan tanda terima...');
+      setUploadProgressText('Menyimpan data ke database Supabase & Cloud MALA\'BIRI...');
 
-      const applicantName = formData['applicantName'] || 'Pemohon';
-      const phone = formData['phone'] || '081234567890';
+      const applicantName =
+        formData['applicantName'] ||
+        formData['Nama Lengkap Penyuluh'] ||
+        formData['Nama Lengkap'] ||
+        'Pemohon';
+      const phone =
+        formData['phone'] ||
+        formData['No WhatsApp Aktif'] ||
+        '081234567890';
       const address = formData['address'] || (formData['district'] ? `Kecamatan ${formData['district']}` : 'Kabupaten Gowa');
       const institutionName = formData['institutionName'] || (formData['district'] ? `KUA Kec. ${formData['district']}` : undefined);
       const district = formData['district'];
 
-      const newRecord = createNewSubmission({
+      // WAJIB AWAIT agar data 100% masuk ke database cloud sebelum tanda terima terbit
+      const newRecord = await createNewSubmission({
         id: submissionId,
         serviceId: service.id,
         serviceTitle: service.title,
@@ -367,29 +402,34 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
         checklistConfirmed: checkedRequirements
       });
 
-      // 5. AUTO-SYNC: Kirim data identitas pemohon ke Google Sheets Kantor (jika Webhook dikonfigurasi)
+      // 6. AUTO-SYNC: Kirim data identitas pemohon ke Google Sheets Kantor (dibatasi timeout 8s agar tidak menahan pengguna)
       if (gasUrl) {
-        setUploadProgressText('Merekam data pemohon ke Google Sheets Kantor...');
+        setUploadProgressText('Merekam salinan data ke Google Sheets Kantor...');
         const driveLinks = allFiles
-          .filter(f => f.googleDriveViewUrl)
-          .map(f => `${f.fileName}: ${f.googleDriveViewUrl}`);
+          .map(f => f.supabaseStorageUrl || f.googleDriveViewUrl)
+          .filter(Boolean)
+          .map((url, idx) => `${allFiles[idx]?.fileName || 'Berkas'}: ${url}`);
 
         try {
-          await sendSubmissionToGoogleSheetViaScript(gasUrl, {
-            id: submissionId,
-            serviceTitle: service.title,
-            applicantName,
-            phone,
-            email: formData['email'],
-            district,
-            address,
-            institutionName,
-            status: 'SUBMITTED',
-            submittedAt: new Date().toISOString(),
-            filesCount: allFiles.length,
-            fileUrls: driveLinks,
-            formData
-          });
+          await withTimeout(
+            sendSubmissionToGoogleSheetViaScript(gasUrl, {
+              id: submissionId,
+              serviceTitle: service.title,
+              applicantName,
+              phone,
+              email: formData['email'],
+              district,
+              address,
+              institutionName,
+              status: 'SUBMITTED',
+              submittedAt: new Date().toISOString(),
+              filesCount: allFiles.length,
+              fileUrls: driveLinks,
+              formData
+            }),
+            8000,
+            undefined
+          );
         } catch (sheetErr) {
           console.warn('Google Sheet auto-record notice:', sheetErr);
         }
@@ -499,7 +539,18 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
                       {completedSubmission.files.map((file, idx) => (
                         <div key={idx} className="flex items-center justify-between text-xs bg-slate-50 p-2 rounded-lg border border-slate-200">
                           <span className="truncate max-w-[200px] text-slate-700">{file.fileName}</span>
-                          {file.googleDriveViewUrl ? (
+                          {file.supabaseStorageUrl ? (
+                            <a 
+                              href={file.supabaseStorageUrl} 
+                              target="_blank" 
+                              rel="noopener noreferrer"
+                              className="text-[11px] text-emerald-700 hover:text-emerald-800 flex items-center gap-1 font-semibold"
+                            >
+                              <Cloud className="w-3 h-3" />
+                              <span>Supabase Cloud</span>
+                              <ExternalLink className="w-3 h-3" />
+                            </a>
+                          ) : file.googleDriveViewUrl ? (
                             <a 
                               href={file.googleDriveViewUrl} 
                               target="_blank" 

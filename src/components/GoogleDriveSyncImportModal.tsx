@@ -293,7 +293,7 @@ export const GoogleDriveSyncImportModal: React.FC<GoogleDriveSyncImportModalProp
 
     setIsSaving(true);
     try {
-      createNewSubmission({
+      await createNewSubmission({
         id: newId,
         serviceId: serviceDef.id,
         serviceTitle: serviceDef.title,

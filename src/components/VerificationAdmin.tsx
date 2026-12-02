@@ -94,6 +94,8 @@ import { resolveAutoKuaName, cleanAndTidyNotes } from '../utils/notesHelper';
 import { DocumentViewerModal } from './DocumentViewerModal';
 import { GoogleDriveIntegrationModal } from './GoogleDriveIntegrationModal';
 import { GoogleDriveSyncImportModal } from './GoogleDriveSyncImportModal';
+import { SupabaseIntegrationModal } from './SupabaseIntegrationModal';
+import { isSupabaseConfigured, onSupabaseConfigChange, loadSupabaseConfigFromCloud } from '../lib/supabase';
 
 interface VerificationAdminProps {
   submissions: SubmissionRecord[];
@@ -249,10 +251,12 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
     applicantName?: string;
   } | null>(null);
 
-  // Google Drive integration modal state
+  // Google Drive & Supabase integration modal state
   const [isGoogleDriveModalOpen, setIsGoogleDriveModalOpen] = useState(false);
   const [isSyncImportModalOpen, setIsSyncImportModalOpen] = useState(false);
+  const [isSupabaseModalOpen, setIsSupabaseModalOpen] = useState(false);
   const [isGasConfigured, setIsGasConfigured] = useState(false);
+  const [isSupabaseReady, setIsSupabaseReady] = useState<boolean>(() => isSupabaseConfigured());
 
   // Fungsi sinkronisasi otomatis komprehensif: Menarik berkas & permohonan baru dari Google Drive & Google Sheets
   const autoSyncDriveAndSheetSubmissions = async (isManualClick: boolean = false) => {
@@ -371,6 +375,13 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
       setIsGasConfigured(!!url);
     });
 
+    loadSupabaseConfigFromCloud().then((cfg) => {
+      setIsSupabaseReady(!!cfg?.enabled);
+    });
+    const unsubSupa = onSupabaseConfigChange((cfg) => {
+      setIsSupabaseReady(!!cfg?.enabled);
+    });
+
     scanAndRecoverAllDriveFiles().then((res) => {
       if (res.totalRecovered > 0) {
         onRefreshSubmissions();
@@ -383,8 +394,11 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
       autoSyncDriveAndSheetSubmissions();
     }, 60000);
 
-    return () => clearInterval(syncInterval);
-  }, [isGoogleDriveModalOpen, isSyncImportModalOpen]);
+    return () => {
+      clearInterval(syncInterval);
+      unsubSupa();
+    };
+  }, [isGoogleDriveModalOpen, isSyncImportModalOpen, isSupabaseModalOpen]);
 
   // Edit Applicant Details Modal state
   const [editingApplicantSub, setEditingApplicantSub] = useState<SubmissionRecord | null>(null);
@@ -859,9 +873,13 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
 
   const handleManualRefreshAll = async () => {
     setIsAutoSyncing(true);
-    setSyncStatusNotice('Menghubungkan ke Cloud Firestore & menyinkronkan data...');
+    setSyncStatusNotice(
+      isSupabaseReady
+        ? 'Menghubungkan ke Supabase & Cloud Firestore untuk menyinkronkan data...'
+        : 'Menghubungkan ke Cloud Firestore & menyinkronkan data...'
+    );
     try {
-      // 1. Tarik langsung data terkini dari Cloud Firestore server (multi-perangkat real-time)
+      // 1. Tarik langsung data terkini dari Supabase & Cloud Firestore server (multi-perangkat real-time)
       const cloudList = await fetchSubmissionsDirectFromCloud();
       
       // 2. Sinkronkan juga dari Google Sheets kantor secara menyeluruh
@@ -950,6 +968,26 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
+          {/* Tombol Interkoneksi Supabase */}
+          <button
+            type="button"
+            onClick={() => setIsSupabaseModalOpen(true)}
+            className={`px-3.5 py-2 rounded-lg text-xs font-bold flex items-center gap-1.5 border shadow-xs transition-colors cursor-pointer ${
+              isSupabaseReady
+                ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-900 border-emerald-300'
+                : 'bg-amber-50 hover:bg-amber-100 text-amber-900 border-amber-300'
+            }`}
+            title="Atur interkoneksi Database & Storage Supabase untuk pengiriman berkas instan"
+          >
+            <span
+              className={`w-2 h-2 rounded-full ${
+                isSupabaseReady ? 'bg-emerald-600 animate-pulse' : 'bg-amber-500 animate-ping'
+              }`}
+            />
+            <Database className={`w-3.5 h-3.5 ${isSupabaseReady ? 'text-emerald-700' : 'text-amber-700'}`} />
+            <span>{isSupabaseReady ? 'Supabase Terhubung' : 'Hubungkan Supabase'}</span>
+          </button>
+
           {/* Export CSV */}
           <button
             onClick={exportToCSV}
@@ -978,8 +1016,24 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
                   className="fixed inset-0 z-20"
                   onClick={() => setIsMoreToolsOpen(false)}
                 />
-                <div className="absolute right-0 mt-1.5 w-60 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-30 animate-in fade-in zoom-in-95 text-xs text-slate-700 divide-y divide-slate-100">
+                <div className="absolute right-0 mt-1.5 w-64 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-30 animate-in fade-in zoom-in-95 text-xs text-slate-700 divide-y divide-slate-100">
                   <div className="py-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsMoreToolsOpen(false);
+                        setIsSupabaseModalOpen(true);
+                      }}
+                      className="w-full px-3.5 py-2 text-left hover:bg-emerald-50 flex items-center justify-between gap-2 font-semibold transition-colors text-emerald-900"
+                    >
+                      <span className="flex items-center gap-2.5">
+                        <Database className="w-4 h-4 text-emerald-700" />
+                        <span>Interkoneksi Supabase</span>
+                      </span>
+                      <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${isSupabaseReady ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
+                        {isSupabaseReady ? 'Aktif' : 'Setup'}
+                      </span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => {
@@ -2226,13 +2280,15 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
                               • {new Date(file.uploadedAt).toLocaleDateString('id-ID')}
                             </span>
                             <span className={`px-1.5 py-0.2 rounded text-[9px] font-semibold border ${
-                              file.googleDriveViewUrl 
-                                ? 'bg-blue-50 border-blue-200 text-blue-800' 
-                                : file.cloudStorageUrl 
-                                  ? 'bg-purple-50 border-purple-200 text-purple-800' 
-                                  : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                              file.supabaseStorageUrl
+                                ? 'bg-emerald-50 border-emerald-300 text-emerald-800'
+                                : file.googleDriveViewUrl 
+                                  ? 'bg-blue-50 border-blue-200 text-blue-800' 
+                                  : file.cloudStorageUrl 
+                                    ? 'bg-purple-50 border-purple-200 text-purple-800' 
+                                    : 'bg-emerald-50 border-emerald-200 text-emerald-800'
                             }`}>
-                              {file.googleDriveViewUrl ? 'File di Drive' : file.cloudStorageUrl ? 'Firebase Cloud' : 'Berkas Terupload'}
+                              {file.supabaseStorageUrl ? 'Supabase Cloud' : file.googleDriveViewUrl ? 'File di Drive' : file.cloudStorageUrl ? 'Firebase Cloud' : 'Berkas Terupload'}
                             </span>
                           </div>
                         </div>
@@ -2710,6 +2766,20 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
         }}
       />
 
+      {/* Supabase Interconnection Modal */}
+      <SupabaseIntegrationModal
+        isOpen={isSupabaseModalOpen}
+        onClose={() => {
+          setIsSupabaseModalOpen(false);
+          setIsSupabaseReady(isSupabaseConfigured());
+        }}
+        officerName={officer.name}
+        onSyncSuccess={() => {
+          setIsSupabaseReady(isSupabaseConfigured());
+          onRefreshSubmissions();
+        }}
+      />
+
       {/* EDIT APPLICANT DETAILS MODAL */}
       {editingApplicantSub && (
         <div className="fixed inset-0 z-50 overflow-y-auto flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-in fade-in duration-150">
@@ -2890,11 +2960,11 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
                   </h4>
                 </div>
                 <p className="text-xs text-emerald-900 leading-relaxed font-medium">
-                  <strong className="text-emerald-950 font-extrabold">Jawabannya: TIDAK PERLU.</strong> Aplikasi MALA'BIRI telah menggunakan teknologi <span className="underline font-bold">Real-time Cloud Database (Firebase Firestore)</span>. Begitu pemohon mendaftar di HP mereka atau petugas mengubah status permohonan, data akan <strong className="text-emerald-950">otomatis masuk dan terbarui secara instan di semua perangkat petugas</strong> (Laptop kantor, HP Android pribadi, iPad, PC KUA) tanpa perlu memencet tombol "Tarik Data" berulang kali.
+                  <strong className="text-emerald-950 font-extrabold">Jawabannya: TIDAK PERLU.</strong> Aplikasi MALA&apos;BIRI telah menggunakan arsitektur ganda <span className="underline font-bold">Real-time Cloud Database (Supabase PostgreSQL &amp; Firebase Firestore)</span>. Begitu pemohon mengunggah laporan di HP mereka, file langsung masuk ke Storage Bucket dan data langsung tampil secara instan di semua perangkat petugas tanpa perlu memencet tombol &quot;Tarik Data&quot; berulang kali.
                 </p>
                 <div className="pt-2 flex items-center gap-2 text-[11px] text-emerald-800 font-semibold">
                   <CheckCircle2 className="w-4 h-4 text-emerald-600 flex-shrink-0" />
-                  <span>Koneksi Real-time Aktif: Pemohon baru otomatis masuk dalam hitungan detik.</span>
+                  <span>Koneksi Real-time Aktif: Pemohon baru dan file laporan otomatis masuk dalam hitungan detik.</span>
                 </div>
               </div>
 
@@ -2910,7 +2980,7 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
                   <div className="p-3 bg-white rounded-lg border border-slate-200">
                     <span className="font-bold text-slate-900 block mb-1">1. Zero-RAM Streaming</span>
                     <p className="text-[11px] text-slate-600 leading-relaxed">
-                      Berkas fisik berukuran puluhan MB langsung diarahkan ke Google Drive / Cloud Storage. Database lokal hanya menyimpan tautan URL aman (&lt; 1 KB). Memori HP petugas tidak terkuras.
+                      Berkas fisik langsung diarahkan ke Supabase Storage Bucket / Google Drive. Database lokal hanya menyimpan tautan URL aman (&lt; 1 KB). Memori HP petugas tidak terkuras.
                     </p>
                   </div>
                   <div className="p-3 bg-white rounded-lg border border-slate-200">

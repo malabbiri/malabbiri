@@ -366,10 +366,11 @@ export function dataURLtoBlob(dataUrl: string): Blob {
  */
 export async function downloadFile(file: UploadedFileInfo, submissionId?: string, applicantName?: string): Promise<void> {
   try {
-    // 0. Highest priority: If file has Firebase Cloud Storage URL (direct permanent raw file)
-    if (file.cloudStorageUrl) {
+    // 0. Highest priority: Direct permanent raw file URL (Supabase Storage or Firebase Cloud Storage)
+    const directStorageUrl = file.supabaseStorageUrl || file.cloudStorageUrl;
+    if (directStorageUrl) {
       try {
-        const response = await fetch(file.cloudStorageUrl);
+        const response = await fetch(directStorageUrl);
         if (response.ok) {
           const blob = await response.blob();
           const downloadUrl = URL.createObjectURL(blob);
@@ -384,7 +385,7 @@ export async function downloadFile(file: UploadedFileInfo, submissionId?: string
         }
       } catch (cloudErr) {
         console.warn('Direct blob fetch failed, falling back to window navigation:', cloudErr);
-        window.open(file.cloudStorageUrl, '_blank');
+        window.open(directStorageUrl, '_blank');
         return;
       }
     }
@@ -432,6 +433,10 @@ export async function downloadFile(file: UploadedFileInfo, submissionId?: string
 
     // If no binary blob is stored locally, open drive link or notify
     if (!blob) {
+      if (file.supabaseStorageUrl) {
+        window.open(file.supabaseStorageUrl, '_blank');
+        return;
+      }
       if (file.googleDriveViewUrl) {
         window.open(file.googleDriveViewUrl, '_blank');
         return;

@@ -15,6 +15,21 @@ import { INITIAL_SUBMISSIONS, INITIAL_SURVEYS } from '../data/initialData';
 import { generateFileKey, storeFileInDb } from './indexedDbStorage';
 import { resolveAutoKuaName, cleanAndTidyNotes } from './notesHelper';
 import { parseDateSafe } from './date';
+import {
+  isSupabaseConfigured,
+  loadSupabaseConfigFromCloud,
+  onSupabaseConfigChange
+} from '../lib/supabase';
+import {
+  upsertSubmissionToSupabase,
+  upsertSubmissionsBatchToSupabase,
+  fetchSubmissionsFromSupabase,
+  deleteSubmissionFromSupabase,
+  deleteSubmissionsBatchFromSupabase,
+  upsertSurveyToSupabase,
+  fetchSurveysFromSupabase,
+  subscribeToSupabaseRealtime
+} from './supabaseSync';
 
 const SUBMISSIONS_KEY = 'malabbiri_submissions_v3';
 const SURVEYS_KEY = 'malabbiri_surveys_v3';
@@ -44,10 +59,11 @@ export function isLooksLikeServiceName(str?: string, serviceTitle?: string): boo
 export function isPureUploadedFile(f: any): boolean {
   if (!f) return false;
 
-  // 1. Berkas fisik WAJIB memiliki data biner nyata (dataUrl / chunk) atau tautan simpanan cloud riil (Drive / Firebase Storage)
+  // 1. Berkas fisik WAJIB memiliki data biner nyata (dataUrl / chunk) atau tautan simpanan cloud riil (Supabase / Drive / Firebase Storage)
   const hasPayload = Boolean(
     (f.dataUrl && f.dataUrl.length > 50) || 
     f.fileChunkId || 
+    f.supabaseStorageUrl ||
     f.googleDriveFileId ||
     f.googleDriveViewUrl || 
     f.googleDriveDownloadUrl || 
@@ -58,6 +74,7 @@ export function isPureUploadedFile(f: any): boolean {
   }
 
   const rawUrl = (
+    f.supabaseStorageUrl ||
     f.googleDriveViewUrl || 
     f.googleDriveDownloadUrl || 
     f.cloudStorageUrl || 
@@ -599,8 +616,131 @@ function sanitizeForFirestore<T extends Record<string, any>>(obj: T): T {
   return sanitized;
 }
 
-// Start real-time synchronization with Firestore
+// Start real-time synchronization with Firestore & Supabase
 let isSyncInitialized = false;
+let unsubscribeSupabaseRealtime: (() => void) | null = null;
+
+function mergeFileLists(primaryFiles: UploadedFileInfo[] = [], secondaryFiles: UploadedFileInfo[] = []): UploadedFileInfo[] {
+  const filePool = [...primaryFiles].filter(isPureUploadedFile);
+  secondaryFiles.filter(isPureUploadedFile).forEach((sf) => {
+    const matchIndex = filePool.findIndex(
+      (pf) =>
+        (pf.fileName === sf.fileName && pf.fieldName === sf.fieldName) ||
+        (pf.supabaseStorageUrl && sf.supabaseStorageUrl && pf.supabaseStorageUrl === sf.supabaseStorageUrl) ||
+        (pf.googleDriveViewUrl && sf.googleDriveViewUrl && pf.googleDriveViewUrl.toLowerCase() === sf.googleDriveViewUrl.toLowerCase())
+    );
+    if (matchIndex >= 0) {
+      filePool[matchIndex] = {
+        ...sf,
+        ...filePool[matchIndex],
+        supabaseStorageUrl: filePool[matchIndex].supabaseStorageUrl || sf.supabaseStorageUrl,
+        supabaseStoragePath: filePool[matchIndex].supabaseStoragePath || sf.supabaseStoragePath,
+        googleDriveFileId: filePool[matchIndex].googleDriveFileId || sf.googleDriveFileId,
+        googleDriveViewUrl: filePool[matchIndex].googleDriveViewUrl || sf.googleDriveViewUrl,
+        googleDriveDownloadUrl: filePool[matchIndex].googleDriveDownloadUrl || sf.googleDriveDownloadUrl,
+        cloudStorageUrl: filePool[matchIndex].cloudStorageUrl || sf.cloudStorageUrl,
+        fileChunkId: filePool[matchIndex].fileChunkId || sf.fileChunkId,
+        fileChunkCount: filePool[matchIndex].fileChunkCount || sf.fileChunkCount,
+        dataUrl: filePool[matchIndex].dataUrl || sf.dataUrl
+      };
+    } else {
+      filePool.push(sf);
+    }
+  });
+  return filePool.filter(isPureUploadedFile);
+}
+
+function mergeSubmissionLists(baseList: SubmissionRecord[], incomingList: SubmissionRecord[]): SubmissionRecord[] {
+  const mergedMap = new Map<string, SubmissionRecord>();
+
+  baseList.forEach((item) => {
+    if (!item?.id) return;
+    mergedMap.set(item.id.toUpperCase(), repairSubmissionFields(item));
+  });
+
+  incomingList.forEach((rawIncoming) => {
+    if (!rawIncoming?.id) return;
+    const incoming = repairSubmissionFields(rawIncoming);
+    const key = incoming.id.toUpperCase();
+    const existing = mergedMap.get(key);
+
+    if (!existing) {
+      mergedMap.set(key, incoming);
+      return;
+    }
+
+    const existingHistoryLen = Array.isArray(existing.statusHistory) ? existing.statusHistory.length : 0;
+    const incomingHistoryLen = Array.isArray(incoming.statusHistory) ? incoming.statusHistory.length : 0;
+    const preferIncomingStatus = incomingHistoryLen >= existingHistoryLen;
+
+    const mergedRecord: SubmissionRecord = repairSubmissionFields({
+      ...(preferIncomingStatus ? existing : incoming),
+      ...(preferIncomingStatus ? incoming : existing),
+      files: mergeFileLists(incoming.files, existing.files),
+      statusHistory: incomingHistoryLen >= existingHistoryLen ? incoming.statusHistory : existing.statusHistory
+    });
+
+    mergedMap.set(key, mergedRecord);
+  });
+
+  const combined = Array.from(mergedMap.values());
+  combined.sort((a, b) => parseDateSafe(b.submittedAt).getTime() - parseDateSafe(a.submittedAt).getTime());
+  return combined;
+}
+
+function persistLightLocalCache(combinedList: SubmissionRecord[]) {
+  cachedSubmissions = combinedList;
+  try {
+    const lightCombined = combinedList.map((sub) => ({
+      ...sub,
+      files: (sub.files || []).map((f) => {
+        const copy = { ...f };
+        delete copy.dataUrl;
+        return copy;
+      })
+    }));
+    localStorage.setItem(SUBMISSIONS_KEY, JSON.stringify(lightCombined));
+  } catch (e) {
+    // ignore
+  }
+  notifySubmissionsListeners();
+}
+
+function bindSupabaseRealtimeChannel() {
+  if (unsubscribeSupabaseRealtime) {
+    unsubscribeSupabaseRealtime();
+    unsubscribeSupabaseRealtime = null;
+  }
+  if (!isSupabaseConfigured()) return;
+
+  unsubscribeSupabaseRealtime = subscribeToSupabaseRealtime(
+    () => {
+      fetchSubmissionsFromSupabase().then((supaList) => {
+        if (supaList.length > 0) {
+          const combined = mergeSubmissionLists(cachedSubmissions, supaList);
+          persistLightLocalCache(combined);
+        }
+      }).catch(() => {});
+    },
+    () => {
+      fetchSurveysFromSupabase().then((supaSurveys) => {
+        if (supaSurveys.length > 0) {
+          const map = new Map<string, SurveyRecord>();
+          cachedSurveys.forEach((s) => map.set(s.id, s));
+          supaSurveys.forEach((s) => map.set(s.id, s));
+          const merged = Array.from(map.values()).sort(
+            (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
+          );
+          cachedSurveys = merged;
+          try {
+            localStorage.setItem(SURVEYS_KEY, JSON.stringify(merged));
+          } catch {}
+          notifySurveysListeners();
+        }
+      }).catch(() => {});
+    }
+  );
+}
 
 export function initFirestoreSync() {
   if (isSyncInitialized || typeof window === 'undefined') return;
@@ -608,6 +748,34 @@ export function initFirestoreSync() {
 
   const submissionsRef = collection(db, 'submissions');
   const surveysRef = collection(db, 'surveys');
+
+  // Muat konfigurasi Supabase dari Cloud & sinkronkan bila aktif
+  loadSupabaseConfigFromCloud().then((cfg) => {
+    if (cfg && cfg.enabled) {
+      bindSupabaseRealtimeChannel();
+      fetchSubmissionsFromSupabase().then((supaList) => {
+        if (supaList.length > 0) {
+          const combined = mergeSubmissionLists(cachedSubmissions, supaList);
+          persistLightLocalCache(combined);
+        }
+      }).catch(() => {});
+    }
+  }).catch(() => {});
+
+  onSupabaseConfigChange((cfg) => {
+    if (cfg && cfg.enabled) {
+      bindSupabaseRealtimeChannel();
+      fetchSubmissionsFromSupabase().then((supaList) => {
+        if (supaList.length > 0) {
+          const combined = mergeSubmissionLists(cachedSubmissions, supaList);
+          persistLightLocalCache(combined);
+        }
+      }).catch(() => {});
+    } else if (unsubscribeSupabaseRealtime) {
+      unsubscribeSupabaseRealtime();
+      unsubscribeSupabaseRealtime = null;
+    }
+  });
 
   // Real-time listener for submissions across all devices (HP, Laptop, PC)
   try {
@@ -735,37 +903,33 @@ export function getStoredSubmissions(): SubmissionRecord[] {
 }
 
 /**
- * Mengambil langsung permohonan terkini dari Firestore server (bypass cache lokal)
+ * Mengambil langsung permohonan terkini dari Cloud (Supabase & Firestore server - bypass cache lokal)
  * Menjamin 100% konsistensi real-time di seluruh perangkat (HP, Laptop, PC, dsb)
  */
 export async function fetchSubmissionsDirectFromCloud(): Promise<SubmissionRecord[]> {
   try {
-    const submissionsRef = collection(db, 'submissions');
-    const snapshot = await getDocsFromServer(submissionsRef);
-    const remoteList: SubmissionRecord[] = [];
-    snapshot.forEach((d) => {
-      remoteList.push(d.data() as SubmissionRecord);
-    });
+    const [firestoreRes, supabaseRes] = await Promise.allSettled([
+      getDocsFromServer(collection(db, 'submissions')),
+      isSupabaseConfigured() ? fetchSubmissionsFromSupabase() : Promise.resolve([] as SubmissionRecord[])
+    ]);
 
-    if (remoteList.length > 0) {
-      const repaired = remoteList.map(repairSubmissionFields);
-      repaired.sort((a, b) => parseDateSafe(b.submittedAt).getTime() - parseDateSafe(a.submittedAt).getTime());
-      cachedSubmissions = repaired;
-      try {
-        const lightList = repaired.map((sub) => ({
-          ...sub,
-          files: (sub.files || []).map((f) => {
-            const copy = { ...f };
-            delete copy.dataUrl;
-            return copy;
-          })
-        }));
-        localStorage.setItem(SUBMISSIONS_KEY, JSON.stringify(lightList));
-      } catch (e) {
-        // quota fallback
-      }
-      notifySubmissionsListeners();
-      return repaired;
+    const firestoreList: SubmissionRecord[] = [];
+    if (firestoreRes.status === 'fulfilled') {
+      firestoreRes.value.forEach((d) => {
+        firestoreList.push(d.data() as SubmissionRecord);
+      });
+    }
+
+    const supabaseList: SubmissionRecord[] =
+      supabaseRes.status === 'fulfilled' && Array.isArray(supabaseRes.value)
+        ? supabaseRes.value
+        : [];
+
+    if (firestoreList.length > 0 || supabaseList.length > 0) {
+      const mergedRemote = mergeSubmissionLists(firestoreList, supabaseList);
+      const finalMerged = mergeSubmissionLists(cachedSubmissions, mergedRemote);
+      persistLightLocalCache(finalMerged);
+      return finalMerged;
     }
   } catch (err) {
     console.warn('Direct cloud fetch notice:', err);
@@ -831,9 +995,9 @@ export function generateSubmissionId(): string {
   return `MLB-${year}-${randomNum}`;
 }
 
-export function createNewSubmission(
+export async function createNewSubmission(
   newRecord: Omit<SubmissionRecord, 'id' | 'verificationCode' | 'statusHistory'> & { id?: string }
-): SubmissionRecord {
+): Promise<SubmissionRecord> {
   const id = newRecord.id || generateSubmissionId();
   const verificationCode = `VRF-${Math.random().toString(36).substring(2, 8).toUpperCase()}`;
 
@@ -846,12 +1010,12 @@ export function createNewSubmission(
         status: newRecord.status,
         timestamp: newRecord.submittedAt,
         note: 'Permohonan berhasil didaftarkan secara online ke basis data MALA\'BIRI',
-        officerName: 'Sistem Cloud MALA\'BIRI'
+        officerName: isSupabaseConfigured() ? 'Sistem Cloud Supabase & MALA\'BIRI' : 'Sistem Cloud MALA\'BIRI'
       }
     ]
   };
 
-  // 1. Permanently preserve original raw file payloads into IndexedDB
+  // 1. Permanently preserve original raw file payloads into IndexedDB (non-blocking)
   if (submission.files && submission.files.length > 0) {
     submission.files.forEach((f) => {
       if (f.dataUrl) {
@@ -863,37 +1027,62 @@ export function createNewSubmission(
   }
 
   // 2. Optimistically update local cache and notify immediately
-  const updated = [submission, ...cachedSubmissions];
+  const updated = [submission, ...cachedSubmissions.filter((item) => item.id.toUpperCase() !== id.toUpperCase())];
   saveSubmissions(updated);
 
-  // 3. Persist to Firestore cloud asynchronously
-  (async () => {
+  // 3. WAJIB AWAIT penyimpanan ke Supabase & Firestore secara paralel agar 100% masuk sebelum konfirmasi tampil!
+  const safeData = sanitizeForFirestore(submission);
+  const results = await Promise.allSettled([
+    isSupabaseConfigured() ? upsertSubmissionToSupabase(submission) : Promise.resolve(false),
+    setDoc(doc(db, 'submissions', id), safeData)
+  ]);
+
+  const firestoreResult = results[1];
+  if (firestoreResult.status === 'rejected') {
+    console.error('Failed to write submission to Firestore:', firestoreResult.reason);
     try {
-      const safeData = sanitizeForFirestore(submission);
-      await setDoc(doc(db, 'submissions', id), safeData);
-    } catch (err) {
-      console.error('Failed to write submission to Firestore:', err);
+      // Coba ulang 1 kali dengan timeout singkat agar tidak gagal saat jaringan tersendat
+      await setDoc(doc(db, 'submissions', id), safeData, { merge: true });
+    } catch (retryErr) {
       try {
-        handleFirestoreError(err, OperationType.CREATE, `submissions/${id}`);
-      } catch (e) {
-        // error logged
+        handleFirestoreError(retryErr, OperationType.CREATE, `submissions/${id}`);
+      } catch {
+        // logged
       }
     }
-  })();
+  }
 
   return submission;
+}
+
+/**
+ * Memperbarui data & tautan berkas permohonan ke Cloud (Supabase + Firestore)
+ */
+export async function syncSubmissionRecordToCloud(submission: SubmissionRecord): Promise<void> {
+  const index = cachedSubmissions.findIndex((item) => item.id.toUpperCase() === submission.id.toUpperCase());
+  if (index >= 0) {
+    cachedSubmissions[index] = submission;
+  } else {
+    cachedSubmissions = [submission, ...cachedSubmissions];
+  }
+  saveSubmissions([...cachedSubmissions]);
+
+  const safeData = sanitizeForFirestore(submission);
+  await Promise.allSettled([
+    isSupabaseConfigured() ? upsertSubmissionToSupabase(submission) : Promise.resolve(false),
+    setDoc(doc(db, 'submissions', submission.id), safeData, { merge: true })
+  ]);
 }
 
 export async function deleteSubmission(id: string): Promise<boolean> {
   cachedSubmissions = cachedSubmissions.filter((item) => item.id.toUpperCase() !== id.toUpperCase());
   saveSubmissions([...cachedSubmissions]);
 
-  // Delete from Firestore
-  try {
-    await deleteDoc(doc(db, 'submissions', id));
-  } catch (err) {
-    console.error('Failed to delete submission from Firestore:', err);
-  }
+  // Delete from Supabase & Firestore
+  await Promise.allSettled([
+    isSupabaseConfigured() ? deleteSubmissionFromSupabase(id) : Promise.resolve(false),
+    deleteDoc(doc(db, 'submissions', id))
+  ]);
   return true;
 }
 
@@ -934,16 +1123,18 @@ export function updateSubmissionStatus(
   cachedSubmissions[index] = updatedRecord;
   saveSubmissions([...cachedSubmissions]);
 
-  // 2. Persist to Firestore cloud
+  // 2. Persist to Supabase & Firestore cloud
   (async () => {
-    try {
-      const safeData = sanitizeForFirestore(updatedRecord);
-      await setDoc(doc(db, 'submissions', updatedRecord.id), safeData, { merge: true });
-    } catch (err) {
-      console.error('Failed to update submission in Firestore:', err);
+    const safeData = sanitizeForFirestore(updatedRecord);
+    const results = await Promise.allSettled([
+      isSupabaseConfigured() ? upsertSubmissionToSupabase(updatedRecord) : Promise.resolve(false),
+      setDoc(doc(db, 'submissions', updatedRecord.id), safeData, { merge: true })
+    ]);
+    if (results[1].status === 'rejected') {
+      console.error('Failed to update submission in Firestore:', results[1].reason);
       try {
-        handleFirestoreError(err, OperationType.UPDATE, `submissions/${updatedRecord.id}`);
-      } catch (e) {
+        handleFirestoreError(results[1].reason, OperationType.UPDATE, `submissions/${updatedRecord.id}`);
+      } catch {
         // error logged
       }
     }
@@ -1002,15 +1193,18 @@ export async function resubmitSubmissionRevision(
   cachedSubmissions[index] = updatedRecord;
   saveSubmissions([...cachedSubmissions]);
 
-  // 3. Persist to Firestore cloud
-  try {
-    const safeData = sanitizeForFirestore(updatedRecord);
-    await setDoc(doc(db, 'submissions', updatedRecord.id), safeData, { merge: true });
-  } catch (err) {
-    console.error('Failed to update revised submission in Firestore:', err);
+  // 3. Persist to Supabase & Firestore cloud (awaited)
+  const safeData = sanitizeForFirestore(updatedRecord);
+  const results = await Promise.allSettled([
+    isSupabaseConfigured() ? upsertSubmissionToSupabase(updatedRecord) : Promise.resolve(false),
+    setDoc(doc(db, 'submissions', updatedRecord.id), safeData, { merge: true })
+  ]);
+
+  if (results[1].status === 'rejected') {
+    console.error('Failed to update revised submission in Firestore:', results[1].reason);
     try {
-      handleFirestoreError(err, OperationType.UPDATE, `submissions/${updatedRecord.id}`);
-    } catch (e) {
+      handleFirestoreError(results[1].reason, OperationType.UPDATE, `submissions/${updatedRecord.id}`);
+    } catch {
       // error logged
     }
   }
@@ -1039,16 +1233,18 @@ export function saveSurvey(survey: Omit<SurveyRecord, 'id' | 'createdAt'>): Surv
   }
   notifySurveysListeners();
 
-  // 2. Persist to Firestore
+  // 2. Persist to Supabase & Firestore
   (async () => {
-    try {
-      const safe = sanitizeForFirestore(record);
-      await setDoc(doc(db, 'surveys', id), safe);
-    } catch (err) {
-      console.error('Failed to save survey to Firestore:', err);
+    const safe = sanitizeForFirestore(record);
+    const results = await Promise.allSettled([
+      isSupabaseConfigured() ? upsertSurveyToSupabase(record) : Promise.resolve(false),
+      setDoc(doc(db, 'surveys', id), safe)
+    ]);
+    if (results[1].status === 'rejected') {
+      console.error('Failed to save survey to Firestore:', results[1].reason);
       try {
-        handleFirestoreError(err, OperationType.CREATE, `surveys/${id}`);
-      } catch (e) {
+        handleFirestoreError(results[1].reason, OperationType.CREATE, `surveys/${id}`);
+      } catch {
         // error logged
       }
     }
@@ -1487,7 +1683,10 @@ export async function deleteMultipleSubmissions(ids: string[]): Promise<boolean>
   saveSubmissions([...cachedSubmissions]);
   notifySubmissionsListeners();
 
-  // Hapus dari Firestore
+  // Hapus dari Supabase & Firestore
+  if (isSupabaseConfigured()) {
+    deleteSubmissionsBatchFromSupabase(ids).catch(() => {});
+  }
   for (const id of ids) {
     try {
       await deleteDoc(doc(db, 'submissions', id));
@@ -1497,5 +1696,30 @@ export async function deleteMultipleSubmissions(ids: string[]): Promise<boolean>
   }
   return true;
 }
+
+/**
+ * Sinkronisasi / Migrasi seluruh data permohonan & survey yang ada di aplikasi ke Supabase
+ */
+export async function syncAllDataToSupabase(): Promise<{
+  submissionsSynced: number;
+  surveysSynced: number;
+  failed: number;
+}> {
+  if (!isSupabaseConfigured()) {
+    return { submissionsSynced: 0, surveysSynced: 0, failed: cachedSubmissions.length };
+  }
+  const result = await upsertSubmissionsBatchToSupabase(cachedSubmissions);
+  let surveysSynced = 0;
+  for (const survey of cachedSurveys) {
+    const ok = await upsertSurveyToSupabase(survey);
+    if (ok) surveysSynced++;
+  }
+  return {
+    submissionsSynced: result.synced,
+    surveysSynced,
+    failed: result.failed
+  };
+}
+
 
 

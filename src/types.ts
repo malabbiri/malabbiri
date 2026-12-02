@@ -25,6 +25,8 @@ export interface UploadedFileInfo {
   uploadedAt: string;
   dataUrl?: string; // Base64 or Blob URL for viewing and downloading
   cloudStorageUrl?: string; // Direct Firebase Cloud Storage URL for cross-device raw file access (up to 10MB+)
+  supabaseStorageUrl?: string; // Direct Supabase Storage public URL for ultra-fast file upload & cross-device access
+  supabaseStoragePath?: string; // Object path inside Supabase Storage bucket
   googleDriveFileId?: string; // Google Drive file ID
   googleDriveViewUrl?: string; // Google Drive web preview URL
   googleDriveDownloadUrl?: string; // Direct Google Drive download URL

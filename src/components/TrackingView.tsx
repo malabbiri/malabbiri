@@ -44,6 +44,8 @@ import { resubmitSubmissionRevision, isPureUploadedFile } from '../utils/storage
 import { getGoogleAppsScriptUrl, uploadFileToGoogleDriveViaScript } from '../utils/googleAppsScript';
 import { saveFileInChunks } from '../utils/chunkedStorage';
 import { APP_INFO } from '../data/services';
+import { isSupabaseConfigured } from '../lib/supabase';
+import { uploadFileToSupabaseStorage } from '../utils/supabaseSync';
 
 interface TrackingViewProps {
   submissions: SubmissionRecord[];
@@ -289,7 +291,14 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
 
     try {
       const gasUrl = await getGoogleAppsScriptUrl();
+      const supabaseReady = isSupabaseConfigured();
       const updatedFiles: UploadedFileInfo[] = [...activeSubmission.files];
+
+      const withTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+        Promise.race([
+          promise,
+          new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))
+        ]);
 
       // 1. Process replacements
       for (const [idxStr, rep] of Object.entries(replacementFiles)) {
@@ -297,7 +306,26 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
         const originalFile = updatedFiles[idx];
         if (!originalFile) continue;
 
-        setRevisionProgressText(`Menyimpan perbaikan (${rep.file.name})...`);
+        setRevisionProgressText(`Mengunggah perbaikan (${rep.file.name})...`);
+
+        let supaUrl: string | undefined = undefined;
+        let supaPath: string | undefined = undefined;
+        if (supabaseReady) {
+          try {
+            const supaRes = await uploadFileToSupabaseStorage(
+              rep.file,
+              activeSubmission.id,
+              rep.file.name,
+              originalFile.fieldName
+            );
+            if (supaRes) {
+              supaUrl = supaRes.publicUrl;
+              supaPath = supaRes.storagePath;
+            }
+          } catch (supaErr) {
+            console.warn('Supabase Storage revision upload warning:', supaErr);
+          }
+        }
 
         let gasViewUrl: string | undefined = undefined;
         let gasDownloadUrl: string | undefined = undefined;
@@ -305,17 +333,23 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
 
         if (gasUrl && rep.dataUrl) {
           try {
-            const res = await uploadFileToGoogleDriveViaScript(
-              gasUrl,
-              rep.dataUrl,
-              rep.file.name,
-              rep.file.type || 'application/pdf',
-              activeSubmission.id,
-              originalFile.fieldName
+            const res = await withTimeout(
+              uploadFileToGoogleDriveViaScript(
+                gasUrl,
+                rep.dataUrl,
+                rep.file.name,
+                rep.file.type || 'application/pdf',
+                activeSubmission.id,
+                originalFile.fieldName
+              ),
+              15000,
+              null as any
             );
-            gasFileId = res.fileId;
-            gasViewUrl = res.viewUrl;
-            gasDownloadUrl = res.downloadUrl;
+            if (res && res.viewUrl) {
+              gasFileId = res.fileId;
+              gasViewUrl = res.viewUrl;
+              gasDownloadUrl = res.downloadUrl;
+            }
           } catch (gasErr) {
             console.warn('Google Drive script upload warning:', gasErr);
           }
@@ -323,7 +357,7 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
 
         let chunkId: string | undefined = undefined;
         let chunkCount: number | undefined = undefined;
-        if (rep.dataUrl && rep.dataUrl.length > 10000) {
+        if (!supaUrl && !gasViewUrl && rep.dataUrl && rep.dataUrl.length > 10000) {
           try {
             const chkId = `chk_rev_${activeSubmission.id}_${idx}_${Date.now()}`;
             const c = await saveFileInChunks(
@@ -348,6 +382,8 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
           fileType: rep.file.type || 'application/pdf',
           uploadedAt: new Date().toISOString(),
           dataUrl: rep.dataUrl,
+          supabaseStorageUrl: supaUrl,
+          supabaseStoragePath: supaPath,
           googleDriveFileId: gasFileId,
           googleDriveViewUrl: gasViewUrl,
           googleDriveDownloadUrl: gasDownloadUrl,
@@ -359,7 +395,26 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
       // 2. Process extra files
       for (let i = 0; i < extraFiles.length; i++) {
         const extra = extraFiles[i];
-        setRevisionProgressText(`Menyimpan dokumen tambahan (${i + 1}/${extraFiles.length}): ${extra.file.name}...`);
+        setRevisionProgressText(`Mengunggah dokumen tambahan (${i + 1}/${extraFiles.length}): ${extra.file.name}...`);
+
+        let supaUrl: string | undefined = undefined;
+        let supaPath: string | undefined = undefined;
+        if (supabaseReady) {
+          try {
+            const supaRes = await uploadFileToSupabaseStorage(
+              extra.file,
+              activeSubmission.id,
+              extra.file.name,
+              `extra_${i + 1}`
+            );
+            if (supaRes) {
+              supaUrl = supaRes.publicUrl;
+              supaPath = supaRes.storagePath;
+            }
+          } catch (supaErr) {
+            console.warn('Supabase Storage extra upload warning:', supaErr);
+          }
+        }
 
         let gasViewUrl: string | undefined = undefined;
         let gasDownloadUrl: string | undefined = undefined;
@@ -367,17 +422,23 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
 
         if (gasUrl && extra.dataUrl) {
           try {
-            const res = await uploadFileToGoogleDriveViaScript(
-              gasUrl,
-              extra.dataUrl,
-              extra.file.name,
-              extra.file.type || 'application/pdf',
-              activeSubmission.id,
-              `extra_${i + 1}`
+            const res = await withTimeout(
+              uploadFileToGoogleDriveViaScript(
+                gasUrl,
+                extra.dataUrl,
+                extra.file.name,
+                extra.file.type || 'application/pdf',
+                activeSubmission.id,
+                `extra_${i + 1}`
+              ),
+              15000,
+              null as any
             );
-            gasFileId = res.fileId;
-            gasViewUrl = res.viewUrl;
-            gasDownloadUrl = res.downloadUrl;
+            if (res && res.viewUrl) {
+              gasFileId = res.fileId;
+              gasViewUrl = res.viewUrl;
+              gasDownloadUrl = res.downloadUrl;
+            }
           } catch (gasErr) {
             console.warn('Google Drive script upload warning:', gasErr);
           }
@@ -385,7 +446,7 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
 
         let chunkId: string | undefined = undefined;
         let chunkCount: number | undefined = undefined;
-        if (extra.dataUrl && extra.dataUrl.length > 10000) {
+        if (!supaUrl && !gasViewUrl && extra.dataUrl && extra.dataUrl.length > 10000) {
           try {
             const chkId = `chk_extra_${activeSubmission.id}_${i}_${Date.now()}`;
             const c = await saveFileInChunks(
@@ -410,6 +471,8 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
           fileType: extra.file.type || 'application/pdf',
           uploadedAt: new Date().toISOString(),
           dataUrl: extra.dataUrl,
+          supabaseStorageUrl: supaUrl,
+          supabaseStoragePath: supaPath,
           googleDriveFileId: gasFileId,
           googleDriveViewUrl: gasViewUrl,
           googleDriveDownloadUrl: gasDownloadUrl,

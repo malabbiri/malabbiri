@@ -26,22 +26,33 @@ export async function saveFileInChunks(
   base64Data: string
 ): Promise<number> {
   const chunksCount = Math.ceil(base64Data.length / CHUNK_SIZE);
+  const nowIso = new Date().toISOString();
+  const batchSize = 5;
 
-  for (let i = 0; i < chunksCount; i++) {
-    const chunkData = base64Data.substring(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
-    const chunkDocId = `${fileId}_part_${i}`;
-    const chunkRef = doc(db, 'file_chunks', chunkDocId);
+  for (let start = 0; start < chunksCount; start += batchSize) {
+    const end = Math.min(start + batchSize, chunksCount);
+    const promises: Promise<void>[] = [];
 
-    await setDoc(chunkRef, {
-      fileId,
-      submissionId,
-      fileName,
-      fileType,
-      chunkIndex: i,
-      totalChunks: chunksCount,
-      data: chunkData,
-      createdAt: new Date().toISOString()
-    });
+    for (let i = start; i < end; i++) {
+      const chunkData = base64Data.substring(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
+      const chunkDocId = `${fileId}_part_${i}`;
+      const chunkRef = doc(db, 'file_chunks', chunkDocId);
+
+      promises.push(
+        setDoc(chunkRef, {
+          fileId,
+          submissionId,
+          fileName,
+          fileType,
+          chunkIndex: i,
+          totalChunks: chunksCount,
+          data: chunkData,
+          createdAt: nowIso
+        })
+      );
+    }
+
+    await Promise.all(promises);
   }
 
   return chunksCount;

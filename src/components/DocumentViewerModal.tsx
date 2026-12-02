@@ -41,7 +41,16 @@ export const DocumentViewerModal: React.FC<DocumentViewerModalProps> = ({
     async function resolveFileUrl() {
       setIsLoading(true);
       try {
-        // 0. Check if file has Firebase Cloud Storage URL (direct permanent raw file)
+        // 0. Check if file has Supabase Storage URL (direct permanent raw file)
+        if (file.supabaseStorageUrl) {
+          if (isMounted) {
+            setActiveUrl(file.supabaseStorageUrl);
+            setIsLoading(false);
+          }
+          return;
+        }
+
+        // 0b. Check if file has Firebase Cloud Storage URL (direct permanent raw file)
         if (file.cloudStorageUrl) {
           if (isMounted) {
             setActiveUrl(file.cloudStorageUrl);
@@ -130,6 +139,8 @@ export const DocumentViewerModal: React.FC<DocumentViewerModalProps> = ({
   const handleOpenInNewTab = () => {
     if (activeUrl) {
       window.open(activeUrl, '_blank');
+    } else if (file.supabaseStorageUrl) {
+      window.open(file.supabaseStorageUrl, '_blank');
     } else if (file.googleDriveViewUrl) {
       window.open(file.googleDriveViewUrl, '_blank');
     } else if (file.cloudStorageUrl) {
@@ -153,7 +164,7 @@ export const DocumentViewerModal: React.FC<DocumentViewerModalProps> = ({
                 </h3>
                 <span className="px-2 py-0.5 rounded-full bg-emerald-800 text-emerald-100 border border-emerald-600 text-[10px] font-semibold flex items-center gap-1">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-300"></span>
-                  {file.googleDriveViewUrl ? 'Google Drive Kantor' : file.cloudStorageUrl ? 'Cloud Storage' : 'Berkas Pemohon'}
+                  {file.supabaseStorageUrl ? 'Supabase Storage' : file.googleDriveViewUrl ? 'Google Drive Kantor' : file.cloudStorageUrl ? 'Cloud Storage' : 'Berkas Pemohon'}
                 </span>
               </div>
               <p className="text-xs text-emerald-100">
@@ -172,7 +183,7 @@ export const DocumentViewerModal: React.FC<DocumentViewerModalProps> = ({
               <span className="hidden sm:inline">Unduh Berkas</span>
             </button>
 
-            {(activeUrl || file.googleDriveViewUrl || file.cloudStorageUrl) && (
+            {(activeUrl || file.supabaseStorageUrl || file.googleDriveViewUrl || file.cloudStorageUrl) && (
               <button
                 onClick={handleOpenInNewTab}
                 className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white border border-white/20 transition-all cursor-pointer"
@@ -320,7 +331,7 @@ export const DocumentViewerModal: React.FC<DocumentViewerModalProps> = ({
                 <div className="flex justify-between items-center">
                   <span className="text-slate-500">Lokasi Penyimpanan:</span>
                   <span className="text-emerald-700 font-semibold">
-                    {file.googleDriveViewUrl ? 'Google Drive Kantor' : file.cloudStorageUrl ? 'Firebase Storage' : 'Sistem Unggahan MALA\'BIRI'}
+                    {file.supabaseStorageUrl ? 'Supabase Storage' : file.googleDriveViewUrl ? 'Google Drive Kantor' : file.cloudStorageUrl ? 'Firebase Storage' : 'Sistem Unggahan MALA\'BIRI'}
                   </span>
                 </div>
               </div>

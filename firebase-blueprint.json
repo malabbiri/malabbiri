@@ -62,7 +62,7 @@
       "description": "Daftar akun petugas verifikasi Bimas Islam"
     },
     "/app_settings/{settingId}": {
-      "description": "Konfigurasi integrasi sistem (misal Google Drive Apps Script URL)"
+      "description": "Konfigurasi integrasi sistem (misal Google Drive Apps Script URL dan konfigurasi publik interkoneksi Supabase)"
     },
     "/file_chunks/{chunkId}": {
       "description": "Penyimpanan berkas asli terbagi (chunked) gratis antar perangkat"
