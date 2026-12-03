@@ -302,8 +302,11 @@ export async function loadSupabaseConfigFromCloud(): Promise<SupabaseIntegration
   if (envCfg) return envCfg;
 
   try {
-    const snap = await getDoc(doc(db, 'app_settings', SUPABASE_SETTING_DOC_ID));
-    if (snap.exists()) {
+    const snap = await Promise.race([
+      getDoc(doc(db, 'app_settings', SUPABASE_SETTING_DOC_ID)),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500))
+    ]);
+    if (snap && snap.exists()) {
       const data = snap.data() as Partial<SupabaseIntegrationConfig>;
       if (
         data &&

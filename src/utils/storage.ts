@@ -1093,26 +1093,43 @@ export async function createNewSubmission(
   const updated = [submission, ...cachedSubmissions.filter((item) => item.id.toUpperCase() !== id.toUpperCase())];
   saveSubmissions(updated);
 
-  // 3. WAJIB AWAIT penyimpanan ke Supabase & Firestore secara paralel agar 100% masuk sebelum konfirmasi tampil!
+  // 3. Simpan ke Supabase & Firestore secara paralel dengan batas waktu aman agar tidak berputar-putar saat jaringan/kuota tersendat
   const safeData = sanitizeForFirestore(submission);
-  const results = await Promise.allSettled([
-    isSupabaseConfigured() ? upsertSubmissionToSupabase(submission) : Promise.resolve(false),
-    setDoc(doc(db, 'submissions', id), safeData)
+  const raceTimeout = <T,>(promise: Promise<T>, ms: number, timeoutVal: T): Promise<T> =>
+    Promise.race([
+      promise,
+      new Promise<T>((resolve) => setTimeout(() => resolve(timeoutVal), ms))
+    ]);
+
+  const supabaseEnabled = isSupabaseConfigured();
+  const supabasePromise = supabaseEnabled
+    ? raceTimeout(upsertSubmissionToSupabase(submission).catch(() => false), 8000, false)
+    : Promise.resolve(false);
+
+  const firestoreWritePromise = setDoc(doc(db, 'submissions', id), safeData)
+    .then(() => 'ok' as const)
+    .catch((err) => {
+      console.error('Failed to write submission to Firestore:', err);
+      // Coba ulang di latar belakang tanpa memblokir layar pemohon
+      setDoc(doc(db, 'submissions', id), safeData, { merge: true }).catch((retryErr) => {
+        try {
+          handleFirestoreError(retryErr, OperationType.CREATE, `submissions/${id}`);
+        } catch {
+          // logged
+        }
+      });
+      return 'error' as const;
+    });
+
+  // Tunggu Supabase selesai (maks 8s); untuk Firestore tunggu maksimal 4s jika Supabase aktif (atau 6s jika tidak)
+  const [supabaseSaved] = await Promise.all([
+    supabasePromise,
+    raceTimeout(firestoreWritePromise, supabaseEnabled ? 4000 : 6000, 'timeout' as const)
   ]);
 
-  const firestoreResult = results[1];
-  if (firestoreResult.status === 'rejected') {
-    console.error('Failed to write submission to Firestore:', firestoreResult.reason);
-    try {
-      // Coba ulang 1 kali dengan timeout singkat agar tidak gagal saat jaringan tersendat
-      await setDoc(doc(db, 'submissions', id), safeData, { merge: true });
-    } catch (retryErr) {
-      try {
-        handleFirestoreError(retryErr, OperationType.CREATE, `submissions/${id}`);
-      } catch {
-        // logged
-      }
-    }
+  if (supabaseEnabled && !supabaseSaved) {
+    // Pastikan tetap mencoba ulang sinkronisasi Supabase di latar belakang jika timeout sementara
+    upsertSubmissionToSupabase(submission).catch(() => {});
   }
 
   return submission;
@@ -1261,21 +1278,32 @@ export async function resubmitSubmissionRevision(
   cachedSubmissions[index] = updatedRecord;
   saveSubmissions([...cachedSubmissions]);
 
-  // 3. Persist to Supabase & Firestore cloud (awaited)
+  // 3. Persist to Supabase & Firestore cloud (dengan batas waktu aman agar tidak macet)
   const safeData = sanitizeForFirestore(updatedRecord);
-  const results = await Promise.allSettled([
-    isSupabaseConfigured() ? upsertSubmissionToSupabase(updatedRecord) : Promise.resolve(false),
-    setDoc(doc(db, 'submissions', updatedRecord.id), safeData, { merge: true })
-  ]);
+  const supabaseEnabled = isSupabaseConfigured();
+  const raceTimeout = <T,>(promise: Promise<T>, ms: number, timeoutVal: T): Promise<T> =>
+    Promise.race([
+      promise,
+      new Promise<T>((resolve) => setTimeout(() => resolve(timeoutVal), ms))
+    ]);
 
-  if (results[1].status === 'rejected') {
-    console.error('Failed to update revised submission in Firestore:', results[1].reason);
-    try {
-      handleFirestoreError(results[1].reason, OperationType.UPDATE, `submissions/${updatedRecord.id}`);
-    } catch {
-      // error logged
-    }
-  }
+  await Promise.all([
+    supabaseEnabled
+      ? raceTimeout(upsertSubmissionToSupabase(updatedRecord).catch(() => false), 8000, false)
+      : Promise.resolve(false),
+    raceTimeout(
+      setDoc(doc(db, 'submissions', updatedRecord.id), safeData, { merge: true }).catch((err) => {
+        console.error('Failed to update revised submission in Firestore:', err);
+        try {
+          handleFirestoreError(err, OperationType.UPDATE, `submissions/${updatedRecord.id}`);
+        } catch {
+          // error logged
+        }
+      }),
+      supabaseEnabled ? 4000 : 6000,
+      undefined
+    )
+  ]);
 
   return updatedRecord;
 }

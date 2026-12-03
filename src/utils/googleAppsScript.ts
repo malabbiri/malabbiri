@@ -419,11 +419,14 @@ export async function getGoogleAppsScriptUrl(): Promise<string | null> {
     return cachedScriptUrl;
   }
 
-  // 3. Check Firestore app_settings
+  // 3. Check Firestore app_settings (dengan batas waktu 3.5 detik agar tidak macet)
   try {
     const docRef = doc(db, 'app_settings', SETTING_DOC_ID);
-    const snap = await getDoc(docRef);
-    if (snap.exists()) {
+    const snap = await Promise.race([
+      getDoc(docRef),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500))
+    ]);
+    if (snap && snap.exists()) {
       const data = snap.data();
       if (data?.url && typeof data.url === 'string' && data.url.startsWith('https://script.google.com/')) {
         cachedScriptUrl = data.url.trim();
