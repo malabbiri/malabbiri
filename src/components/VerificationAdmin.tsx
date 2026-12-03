@@ -1023,7 +1023,7 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
                   className="fixed inset-0 z-20"
                   onClick={() => setIsMoreToolsOpen(false)}
                 />
-                <div className="absolute right-0 mt-1.5 w-64 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-30 animate-in fade-in zoom-in-95 text-xs text-slate-700 divide-y divide-slate-100">
+                <div className="absolute left-0 sm:left-auto sm:right-0 mt-1.5 w-72 max-w-[calc(100vw-2rem)] bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-30 animate-in fade-in zoom-in-95 text-xs text-slate-700 divide-y divide-slate-100">
                   <div className="py-1">
                     <button
                       type="button"
@@ -1034,10 +1034,10 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
                       className="w-full px-3.5 py-2 text-left hover:bg-emerald-50 flex items-center justify-between gap-2 font-semibold transition-colors text-emerald-900"
                     >
                       <span className="flex items-center gap-2.5">
-                        <Database className="w-4 h-4 text-emerald-700" />
+                        <Database className="w-4 h-4 text-emerald-700 flex-shrink-0" />
                         <span>Interkoneksi Supabase</span>
                       </span>
-                      <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${isSupabaseReady ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
+                      <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold flex-shrink-0 ${isSupabaseReady ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'}`}>
                         {isSupabaseReady ? 'Aktif' : 'Setup'}
                       </span>
                     </button>
@@ -1047,10 +1047,15 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
                         setIsMoreToolsOpen(false);
                         setIsGoogleDriveModalOpen(true);
                       }}
-                      className="w-full px-3.5 py-2 text-left hover:bg-slate-50 flex items-center gap-2.5 font-medium transition-colors"
+                      className="w-full px-3.5 py-2 text-left hover:bg-slate-50 flex items-center justify-between gap-2 font-medium transition-colors"
                     >
-                      <FileSpreadsheet className="w-4 h-4 text-emerald-600" />
-                      <span>Integrasi Webhook Drive & Sheets</span>
+                      <span className="flex items-center gap-2.5">
+                        <FileSpreadsheet className="w-4 h-4 text-emerald-600 flex-shrink-0" />
+                        <span>Integrasi Webhook Drive & Sheets</span>
+                      </span>
+                      <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold flex-shrink-0 ${isGasConfigured ? 'bg-emerald-100 text-emerald-800' : 'bg-slate-100 text-slate-600'}`}>
+                        {isGasConfigured ? 'Aktif' : 'Setup'}
+                      </span>
                     </button>
                     <button
                       type="button"
