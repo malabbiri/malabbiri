@@ -887,7 +887,7 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
     );
     try {
       // 1. Tarik langsung data terkini dari Supabase & Cloud Firestore server (multi-perangkat real-time)
-      const cloudList = await fetchSubmissionsDirectFromCloud();
+      const cloudList = await fetchSubmissionsDirectFromCloud(true);
       
       // 2. Sinkronkan juga dari Google Sheets kantor secara menyeluruh
       await autoSyncDriveAndSheetSubmissions(true);

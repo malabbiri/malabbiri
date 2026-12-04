@@ -109,14 +109,22 @@ export function isPureUploadedFile(f: any): boolean {
   if (!f) return false;
 
   // 1. Berkas fisik WAJIB memiliki data biner nyata (dataUrl / chunk) atau tautan simpanan cloud riil (Supabase / Drive / Firebase Storage)
+  const hasAppStorage = Boolean(
+    f.supabaseStorageUrl ||
+    f.cloudStorageUrl ||
+    f.fileChunkId ||
+    (f.dataUrl && f.dataUrl.length > 50 && !f.googleDriveViewUrl)
+  );
+  if (hasAppStorage) {
+    // Berkas yang diunggah langsung ke Supabase Storage / Cloud Storage / Chunked Storage / DataURL app adalah unggahan asli pemohon
+    return true;
+  }
+
   const hasPayload = Boolean(
     (f.dataUrl && f.dataUrl.length > 50) || 
-    f.fileChunkId || 
-    f.supabaseStorageUrl ||
     f.googleDriveFileId ||
     f.googleDriveViewUrl || 
-    f.googleDriveDownloadUrl || 
-    f.cloudStorageUrl
+    f.googleDriveDownloadUrl
   );
   if (!hasPayload) {
     return false;
@@ -321,6 +329,10 @@ export function extractAllDriveFilesFromSubmission(sub: any): UploadedFileInfo[]
       fileType: f.fileType || 'application/pdf',
       uploadedAt: f.uploadedAt || sub.submittedAt || new Date().toISOString(),
       dataUrl: f.dataUrl,
+      supabaseStorageUrl: f.supabaseStorageUrl,
+      supabaseStoragePath: f.supabaseStoragePath,
+      fileChunkId: f.fileChunkId,
+      fileChunkCount: f.fileChunkCount,
       googleDriveFileId: f.googleDriveFileId,
       googleDriveViewUrl: viewUrl,
       googleDriveDownloadUrl: dlUrl,
@@ -832,124 +844,137 @@ export function initFirestoreSync() {
     }
   });
 
-  // Real-time listener for submissions across all devices (HP, Laptop, PC)
-  try {
-    const qSubmissions = query(submissionsRef);
-    onSnapshot(
-      qSubmissions,
-      (snapshot) => {
-        const deletedIds = getDeletedSubmissionIds();
-        const remoteList: SubmissionRecord[] = [];
-        snapshot.forEach((d) => {
-          const item = d.data() as SubmissionRecord;
-          if (item?.id && !deletedIds.has(item.id.toUpperCase())) {
-            remoteList.push(item);
-          }
-        });
+  // Real-time listener for submissions across all devices (hanya aktif jika Supabase belum aktif agar hemat kuota baca Firestore harian)
+  let unsubscribeFirestoreSubs: (() => void) | null = null;
+  let unsubscribeFirestoreSurveys: (() => void) | null = null;
 
-        // Preserve local file dataUrls when remote Firestore snapshot omits them
-        const existingMap = new Map(cachedSubmissions.map((s) => [s.id.toUpperCase(), s]));
-        const mergedList: SubmissionRecord[] = remoteList.map((remoteSub) => {
-          const repairedRemote = repairSubmissionFields(remoteSub);
-          const localSub = existingMap.get(remoteSub.id.toUpperCase());
-          if (!localSub) return repairedRemote;
-
-          const filePool = [...(repairedRemote.files || [])].filter(isPureUploadedFile);
-          (localSub.files || []).filter(isPureUploadedFile).forEach((lf) => {
-            const matchIndex = filePool.findIndex(
-              (rf) => (rf.fileName === lf.fileName && rf.fieldName === lf.fieldName) ||
-                      (rf.googleDriveViewUrl && lf.googleDriveViewUrl && rf.googleDriveViewUrl.toLowerCase() === lf.googleDriveViewUrl.toLowerCase())
-            );
-            if (matchIndex >= 0) {
-              if (lf.dataUrl && !filePool[matchIndex].dataUrl) {
-                filePool[matchIndex] = { ...filePool[matchIndex], dataUrl: lf.dataUrl };
+  const startFirestoreSnapshotListeners = () => {
+    if (!unsubscribeFirestoreSubs) {
+      try {
+        const qSubmissions = query(submissionsRef);
+        unsubscribeFirestoreSubs = onSnapshot(
+          qSubmissions,
+          (snapshot) => {
+            const deletedIds = getDeletedSubmissionIds();
+            const remoteList: SubmissionRecord[] = [];
+            snapshot.forEach((d) => {
+              const item = d.data() as SubmissionRecord;
+              if (item?.id && !deletedIds.has(item.id.toUpperCase())) {
+                remoteList.push(item);
               }
-            } else {
-              filePool.push(lf);
+            });
+
+            // Gabungkan file secara utuh agar supabaseStorageUrl, googleDriveViewUrl, cloudStorageUrl, fileChunkId, dan dataUrl TIDAK pernah hilang tertimpa
+            const existingMap = new Map(cachedSubmissions.map((s) => [s.id.toUpperCase(), s]));
+            const mergedList: SubmissionRecord[] = remoteList.map((remoteSub) => {
+              const repairedRemote = repairSubmissionFields(remoteSub);
+              const localSub = existingMap.get(remoteSub.id.toUpperCase());
+              if (!localSub) return repairedRemote;
+
+              return repairSubmissionFields({
+                ...repairedRemote,
+                files: mergeFileLists(repairedRemote.files, localSub.files)
+              });
+            });
+
+            // CRITICAL: Jangan pernah menghapus permohonan lokal yang baru dibuat sebelum Firestore snapshot selesai menulis
+            const remoteIds = new Set(remoteList.map((s) => s.id.toUpperCase()));
+            const localUnsynced = cachedSubmissions
+              .filter((s) => s && s.id && !remoteIds.has(s.id.toUpperCase()))
+              .map(repairSubmissionFields);
+
+            // Upload permohonan lokal yang belum tersimpan di Firestore ke cloud (maksimal 5 item di background)
+            localUnsynced.slice(0, 5).forEach((unsyncedSub) => {
+              try {
+                const safeData = sanitizeForFirestore(unsyncedSub);
+                setDoc(doc(db, 'submissions', unsyncedSub.id), safeData, { merge: true }).catch(() => {});
+              } catch (e) {}
+            });
+
+            const combinedList = mergeSubmissionLists(localUnsynced, mergedList);
+
+            cachedSubmissions = combinedList;
+            try {
+              const lightCombined = combinedList.map((sub) => ({
+                ...sub,
+                files: (sub.files || []).map((f) => {
+                  const copy = { ...f };
+                  delete copy.dataUrl;
+                  return copy;
+                })
+              }));
+              localStorage.setItem(SUBMISSIONS_KEY, JSON.stringify(lightCombined));
+            } catch (e) {
+              // ignore
             }
-          });
-
-          return repairSubmissionFields({ ...repairedRemote, files: filePool.filter(isPureUploadedFile) });
-        });
-
-        // CRITICAL: Jangan pernah menghapus permohonan lokal yang baru dibuat sebelum Firestore snapshot selesai menulis
-        const remoteIds = new Set(remoteList.map((s) => s.id.toUpperCase()));
-        const localUnsynced = cachedSubmissions
-          .filter((s) => s && s.id && !remoteIds.has(s.id.toUpperCase()))
-          .map(repairSubmissionFields);
-
-        // Upload permohonan lokal yang belum tersimpan di Firestore ke cloud (maksimal 5 item di background)
-        localUnsynced.slice(0, 5).forEach((unsyncedSub) => {
-          try {
-            const safeData = sanitizeForFirestore(unsyncedSub);
-            setDoc(doc(db, 'submissions', unsyncedSub.id), safeData, { merge: true }).catch(() => {});
-          } catch (e) {}
-        });
-
-        const combinedList = [...localUnsynced, ...mergedList];
-
-        // Sort descending by submission time (terbaru di atas)
-        combinedList.sort((a, b) => parseDateSafe(b.submittedAt).getTime() - parseDateSafe(a.submittedAt).getTime());
-
-        cachedSubmissions = combinedList;
-        try {
-          const lightCombined = combinedList.map((sub) => ({
-            ...sub,
-            files: (sub.files || []).map((f) => {
-              const copy = { ...f };
-              delete copy.dataUrl;
-              return copy;
-            })
-          }));
-          localStorage.setItem(SUBMISSIONS_KEY, JSON.stringify(lightCombined));
-        } catch (e) {
-          // ignore
-        }
-        notifySubmissionsListeners();
-      },
-      (error) => {
-        try {
-          handleFirestoreError(error, OperationType.LIST, 'submissions');
-        } catch (e) {
-          console.warn('Falling back to cached submissions:', e);
-        }
+            notifySubmissionsListeners();
+          },
+          (error) => {
+            try {
+              handleFirestoreError(error, OperationType.LIST, 'submissions');
+            } catch (e) {
+              console.warn('Falling back to cached submissions:', e);
+            }
+          }
+        );
+      } catch (err) {
+        console.error('Failed to bind submissions snapshot listener:', err);
       }
-    );
-  } catch (err) {
-    console.error('Failed to bind submissions snapshot listener:', err);
+    }
+
+    if (!unsubscribeFirestoreSurveys) {
+      try {
+        const qSurveys = query(surveysRef);
+        unsubscribeFirestoreSurveys = onSnapshot(
+          qSurveys,
+          (snapshot) => {
+            const remoteList: SurveyRecord[] = [];
+            snapshot.forEach((d) => {
+              remoteList.push(d.data() as SurveyRecord);
+            });
+
+            remoteList.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+            cachedSurveys = remoteList;
+            try {
+              localStorage.setItem(SURVEYS_KEY, JSON.stringify(remoteList));
+            } catch (e) {
+              // ignore
+            }
+            notifySurveysListeners();
+          },
+          (error) => {
+            try {
+              handleFirestoreError(error, OperationType.LIST, 'surveys');
+            } catch (e) {
+              console.warn('Falling back to cached surveys:', e);
+            }
+          }
+        );
+      } catch (err) {
+        console.error('Failed to bind surveys snapshot listener:', err);
+      }
+    }
+  };
+
+  // Jika Supabase belum terhubung di awal, aktifkan listener Firestore; bila Supabase aktif, hemat kuota Firestore
+  if (!isSupabaseConfigured()) {
+    startFirestoreSnapshotListeners();
   }
 
-  // Real-time listener for surveys
-  try {
-    const qSurveys = query(surveysRef);
-    onSnapshot(
-      qSurveys,
-      (snapshot) => {
-        const remoteList: SurveyRecord[] = [];
-        snapshot.forEach((d) => {
-          remoteList.push(d.data() as SurveyRecord);
-        });
-
-        remoteList.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
-        cachedSurveys = remoteList;
-        try {
-          localStorage.setItem(SURVEYS_KEY, JSON.stringify(remoteList));
-        } catch (e) {
-          // ignore
-        }
-        notifySurveysListeners();
-      },
-      (error) => {
-        try {
-          handleFirestoreError(error, OperationType.LIST, 'surveys');
-        } catch (e) {
-          console.warn('Falling back to cached surveys:', e);
-        }
+  onSupabaseConfigChange((cfg) => {
+    if (!cfg || !cfg.enabled) {
+      startFirestoreSnapshotListeners();
+    } else {
+      if (unsubscribeFirestoreSubs) {
+        unsubscribeFirestoreSubs();
+        unsubscribeFirestoreSubs = null;
       }
-    );
-  } catch (err) {
-    console.error('Failed to bind surveys snapshot listener:', err);
-  }
+      if (unsubscribeFirestoreSurveys) {
+        unsubscribeFirestoreSurveys();
+        unsubscribeFirestoreSurveys = null;
+      }
+    }
+  });
 }
 
 // Automatically trigger sync when imported
@@ -965,15 +990,27 @@ export function getStoredSubmissions(): SubmissionRecord[] {
  * Mengambil langsung permohonan terkini dari Cloud (Supabase & Firestore server - bypass cache lokal)
  * Menjamin 100% konsistensi real-time di seluruh perangkat (HP, Laptop, PC, dsb)
  */
-export async function fetchSubmissionsDirectFromCloud(): Promise<SubmissionRecord[]> {
+export async function fetchSubmissionsDirectFromCloud(includeFirestore: boolean = false): Promise<SubmissionRecord[]> {
   try {
+    if (!isSupabaseConfigured()) {
+      await Promise.race([
+        loadSupabaseConfigFromCloud(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
+      ]).catch(() => null);
+    }
+
+    const supabaseReady = isSupabaseConfigured();
+    const shouldQueryFirestore = includeFirestore || !supabaseReady;
+
     const [firestoreRes, supabaseRes] = await Promise.allSettled([
-      getDocsFromServer(collection(db, 'submissions')),
-      isSupabaseConfigured() ? fetchSubmissionsFromSupabase() : Promise.resolve([] as SubmissionRecord[])
+      shouldQueryFirestore
+        ? getDocsFromServer(collection(db, 'submissions'))
+        : Promise.resolve(null),
+      supabaseReady ? fetchSubmissionsFromSupabase() : Promise.resolve([] as SubmissionRecord[])
     ]);
 
     const firestoreList: SubmissionRecord[] = [];
-    if (firestoreRes.status === 'fulfilled') {
+    if (firestoreRes.status === 'fulfilled' && firestoreRes.value) {
       firestoreRes.value.forEach((d) => {
         firestoreList.push(d.data() as SubmissionRecord);
       });

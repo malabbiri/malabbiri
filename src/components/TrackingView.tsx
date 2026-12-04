@@ -44,8 +44,9 @@ import { resubmitSubmissionRevision, isPureUploadedFile } from '../utils/storage
 import { getGoogleAppsScriptUrl, uploadFileToGoogleDriveViaScript } from '../utils/googleAppsScript';
 import { saveFileInChunks } from '../utils/chunkedStorage';
 import { APP_INFO } from '../data/services';
-import { isSupabaseConfigured } from '../lib/supabase';
+import { isSupabaseConfigured, loadSupabaseConfigFromCloud } from '../lib/supabase';
 import { uploadFileToSupabaseStorage } from '../utils/supabaseSync';
+import { uploadRawFileToCloudStorage } from '../utils/cloudStorage';
 
 interface TrackingViewProps {
   submissions: SubmissionRecord[];
@@ -79,6 +80,7 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
   const [isSubmittingRevision, setIsSubmittingRevision] = useState(false);
   const [revisionProgressText, setRevisionProgressText] = useState('');
   const [revisionSuccessNotice, setRevisionSuccessNotice] = useState<string | null>(null);
+  const [revisionError, setRevisionError] = useState<string | null>(null);
 
   // Reset revision temporary form state when viewing a different submission
   useEffect(() => {
@@ -88,6 +90,7 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
     setShowAddExtraDoc(false);
     setApplicantRevisionNote('');
     setRevisionSuccessNotice(null);
+    setRevisionError(null);
   }, [activeSubmission?.id]);
 
   // Keep activeSubmission reactive to submissions array changes
@@ -210,14 +213,16 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
 
   const handleSelectReplacementFile = async (fileIndex: number, e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
     const sizeMB = file.size / (1024 * 1024);
     if (sizeMB > 15) {
-      alert(`Ukuran file "${file.name}" (${sizeMB.toFixed(2)} MB) melebihi batas maksimal 15 MB.`);
+      setRevisionError(`Ukuran file "${file.name}" (${sizeMB.toFixed(2)} MB) melebihi batas maksimal 15 MB.`);
       return;
     }
 
+    setRevisionError(null);
     let dataUrl = '';
     try {
       dataUrl = await readFileAsDataURL(file);
@@ -241,14 +246,16 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
 
   const handleAddExtraFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
     const sizeMB = file.size / (1024 * 1024);
     if (sizeMB > 15) {
-      alert(`Ukuran file "${file.name}" (${sizeMB.toFixed(2)} MB) melebihi batas maksimal 15 MB.`);
+      setRevisionError(`Ukuran file "${file.name}" (${sizeMB.toFixed(2)} MB) melebihi batas maksimal 15 MB.`);
       return;
     }
 
+    setRevisionError(null);
     let dataUrl = '';
     try {
       dataUrl = await readFileAsDataURL(file);
@@ -282,23 +289,67 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
     const totalExtras = extraFiles.length;
 
     if (totalReplacements === 0 && totalExtras === 0) {
-      alert('Silakan pilih minimal 1 berkas perbaikan baru untuk diunggah.');
+      setRevisionError('Silakan pilih minimal 1 berkas perbaikan baru untuk diunggah.');
       return;
     }
 
     setIsSubmittingRevision(true);
+    setRevisionError(null);
     setRevisionProgressText('Mempersiapkan pengunggahan perbaikan berkas...');
 
     try {
-      const gasUrl = await getGoogleAppsScriptUrl();
-      const supabaseReady = isSupabaseConfigured();
-      const updatedFiles: UploadedFileInfo[] = [...activeSubmission.files];
-
       const withTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
         Promise.race([
           promise,
           new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))
         ]);
+
+      const [gasUrl] = await Promise.all([
+        withTimeout(getGoogleAppsScriptUrl(), 2500, null),
+        !isSupabaseConfigured()
+          ? withTimeout(loadSupabaseConfigFromCloud(), 2500, null)
+          : Promise.resolve(null)
+      ]);
+      const supabaseReady = isSupabaseConfigured();
+      const updatedFiles: UploadedFileInfo[] = [...activeSubmission.files];
+      const touchedIndices: number[] = [];
+      const uploadFailureReasons: string[] = [];
+
+      const uploadRevisionFileToSupabase = async (
+        blob: File,
+        fieldName: string
+      ) => {
+        if (!supabaseReady) return null;
+        for (let attempt = 1; attempt <= 2; attempt++) {
+          try {
+            const res = await withTimeout(
+              uploadFileToSupabaseStorage(
+                blob,
+                activeSubmission.id,
+                blob.name,
+                fieldName
+              ),
+              45000,
+              '__TIMEOUT__' as any
+            );
+            if (res === '__TIMEOUT__') {
+              if (attempt === 1) {
+                setRevisionProgressText(`Koneksi lambat, mencoba ulang unggah ${blob.name}...`);
+                continue;
+              }
+              uploadFailureReasons.push(`${blob.name}: waktu unggah ke Supabase habis`);
+              return null;
+            }
+            if (res) return res;
+          } catch (supaErr: any) {
+            console.warn(`Supabase Storage revision upload attempt ${attempt} warning:`, supaErr);
+            if (attempt === 2) {
+              uploadFailureReasons.push(`${blob.name}: ${supaErr?.message || 'gagal upload ke Supabase'}`);
+            }
+          }
+        }
+        return null;
+      };
 
       // 1. Process replacements
       for (const [idxStr, rep] of Object.entries(replacementFiles)) {
@@ -308,69 +359,74 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
 
         setRevisionProgressText(`Mengunggah perbaikan (${rep.file.name})...`);
 
-        let supaUrl: string | undefined = undefined;
-        let supaPath: string | undefined = undefined;
-        if (supabaseReady) {
-          try {
-            const supaRes = await uploadFileToSupabaseStorage(
-              rep.file,
-              activeSubmission.id,
-              rep.file.name,
-              originalFile.fieldName
-            );
-            if (supaRes) {
-              supaUrl = supaRes.publicUrl;
-              supaPath = supaRes.storagePath;
-            }
-          } catch (supaErr) {
-            console.warn('Supabase Storage revision upload warning:', supaErr);
-          }
-        }
+        const [supaRes, gasResult] = await Promise.all([
+          uploadRevisionFileToSupabase(rep.file, originalFile.fieldName),
+          gasUrl && rep.dataUrl
+            ? withTimeout(
+                uploadFileToGoogleDriveViaScript(
+                  gasUrl,
+                  rep.dataUrl,
+                  rep.file.name,
+                  rep.file.type || 'application/pdf',
+                  activeSubmission.id,
+                  originalFile.fieldName
+                ).catch((gasErr) => {
+                  console.warn('Google Drive script upload warning:', gasErr);
+                  return null as any;
+                }),
+                20000,
+                null as any
+              )
+            : Promise.resolve(null)
+        ]);
 
-        let gasViewUrl: string | undefined = undefined;
-        let gasDownloadUrl: string | undefined = undefined;
-        let gasFileId: string | undefined = undefined;
-
-        if (gasUrl && rep.dataUrl) {
-          try {
-            const res = await withTimeout(
-              uploadFileToGoogleDriveViaScript(
-                gasUrl,
-                rep.dataUrl,
-                rep.file.name,
-                rep.file.type || 'application/pdf',
-                activeSubmission.id,
-                originalFile.fieldName
-              ),
-              15000,
-              null as any
-            );
-            if (res && res.viewUrl) {
-              gasFileId = res.fileId;
-              gasViewUrl = res.viewUrl;
-              gasDownloadUrl = res.downloadUrl;
-            }
-          } catch (gasErr) {
-            console.warn('Google Drive script upload warning:', gasErr);
-          }
-        }
+        const supaUrl = supaRes?.publicUrl;
+        const supaPath = supaRes?.storagePath;
+        const gasFileId = gasResult?.viewUrl ? gasResult.fileId : undefined;
+        const gasViewUrl = gasResult?.viewUrl ? gasResult.viewUrl : undefined;
+        const gasDownloadUrl = gasResult?.viewUrl ? gasResult.downloadUrl : undefined;
 
         let chunkId: string | undefined = undefined;
         let chunkCount: number | undefined = undefined;
         if (!supaUrl && !gasViewUrl && rep.dataUrl && rep.dataUrl.length > 10000) {
           try {
             const chkId = `chk_rev_${activeSubmission.id}_${idx}_${Date.now()}`;
-            const c = await saveFileInChunks(
-              chkId,
-              activeSubmission.id,
-              rep.file.name,
-              rep.file.type || 'application/pdf',
-              rep.dataUrl
+            const c = await withTimeout(
+              saveFileInChunks(
+                chkId,
+                activeSubmission.id,
+                rep.file.name,
+                rep.file.type || 'application/pdf',
+                rep.dataUrl
+              ),
+              20000,
+              0
             );
-            chunkId = chkId;
-            chunkCount = c;
+            if (c > 0) {
+              chunkId = chkId;
+              chunkCount = c;
+            }
           } catch (cErr) {
             console.warn('Chunked storage warning:', cErr);
+          }
+        }
+
+        let cloudStorageUrl: string | undefined = undefined;
+        if (!supaUrl && !gasViewUrl && !chunkId) {
+          try {
+            const cUrl = await withTimeout(
+              uploadRawFileToCloudStorage(
+                rep.file,
+                activeSubmission.id,
+                rep.file.name,
+                originalFile.fieldName
+              ),
+              12000,
+              ''
+            );
+            if (cUrl) cloudStorageUrl = cUrl;
+          } catch {
+            // Non-blocking fallback
           }
         }
 
@@ -388,8 +444,10 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
           googleDriveViewUrl: gasViewUrl,
           googleDriveDownloadUrl: gasDownloadUrl,
           fileChunkId: chunkId,
-          fileChunkCount: chunkCount
+          fileChunkCount: chunkCount,
+          cloudStorageUrl
         };
+        touchedIndices.push(idx);
       }
 
       // 2. Process extra files
@@ -397,72 +455,78 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
         const extra = extraFiles[i];
         setRevisionProgressText(`Mengunggah dokumen tambahan (${i + 1}/${extraFiles.length}): ${extra.file.name}...`);
 
-        let supaUrl: string | undefined = undefined;
-        let supaPath: string | undefined = undefined;
-        if (supabaseReady) {
-          try {
-            const supaRes = await uploadFileToSupabaseStorage(
-              extra.file,
-              activeSubmission.id,
-              extra.file.name,
-              `extra_${i + 1}`
-            );
-            if (supaRes) {
-              supaUrl = supaRes.publicUrl;
-              supaPath = supaRes.storagePath;
-            }
-          } catch (supaErr) {
-            console.warn('Supabase Storage extra upload warning:', supaErr);
-          }
-        }
+        const [supaRes, gasResult] = await Promise.all([
+          uploadRevisionFileToSupabase(extra.file, `extra_${i + 1}`),
+          gasUrl && extra.dataUrl
+            ? withTimeout(
+                uploadFileToGoogleDriveViaScript(
+                  gasUrl,
+                  extra.dataUrl,
+                  extra.file.name,
+                  extra.file.type || 'application/pdf',
+                  activeSubmission.id,
+                  `extra_${i + 1}`
+                ).catch((gasErr) => {
+                  console.warn('Google Drive script upload warning:', gasErr);
+                  return null as any;
+                }),
+                20000,
+                null as any
+              )
+            : Promise.resolve(null)
+        ]);
 
-        let gasViewUrl: string | undefined = undefined;
-        let gasDownloadUrl: string | undefined = undefined;
-        let gasFileId: string | undefined = undefined;
-
-        if (gasUrl && extra.dataUrl) {
-          try {
-            const res = await withTimeout(
-              uploadFileToGoogleDriveViaScript(
-                gasUrl,
-                extra.dataUrl,
-                extra.file.name,
-                extra.file.type || 'application/pdf',
-                activeSubmission.id,
-                `extra_${i + 1}`
-              ),
-              15000,
-              null as any
-            );
-            if (res && res.viewUrl) {
-              gasFileId = res.fileId;
-              gasViewUrl = res.viewUrl;
-              gasDownloadUrl = res.downloadUrl;
-            }
-          } catch (gasErr) {
-            console.warn('Google Drive script upload warning:', gasErr);
-          }
-        }
+        const supaUrl = supaRes?.publicUrl;
+        const supaPath = supaRes?.storagePath;
+        const gasFileId = gasResult?.viewUrl ? gasResult.fileId : undefined;
+        const gasViewUrl = gasResult?.viewUrl ? gasResult.viewUrl : undefined;
+        const gasDownloadUrl = gasResult?.viewUrl ? gasResult.downloadUrl : undefined;
 
         let chunkId: string | undefined = undefined;
         let chunkCount: number | undefined = undefined;
         if (!supaUrl && !gasViewUrl && extra.dataUrl && extra.dataUrl.length > 10000) {
           try {
             const chkId = `chk_extra_${activeSubmission.id}_${i}_${Date.now()}`;
-            const c = await saveFileInChunks(
-              chkId,
-              activeSubmission.id,
-              extra.file.name,
-              extra.file.type || 'application/pdf',
-              extra.dataUrl
+            const c = await withTimeout(
+              saveFileInChunks(
+                chkId,
+                activeSubmission.id,
+                extra.file.name,
+                extra.file.type || 'application/pdf',
+                extra.dataUrl
+              ),
+              20000,
+              0
             );
-            chunkId = chkId;
-            chunkCount = c;
+            if (c > 0) {
+              chunkId = chkId;
+              chunkCount = c;
+            }
           } catch (cErr) {
             console.warn('Chunked storage warning:', cErr);
           }
         }
 
+        let cloudStorageUrl: string | undefined = undefined;
+        if (!supaUrl && !gasViewUrl && !chunkId) {
+          try {
+            const cUrl = await withTimeout(
+              uploadRawFileToCloudStorage(
+                extra.file,
+                activeSubmission.id,
+                extra.file.name,
+                `extra_${i + 1}`
+              ),
+              12000,
+              ''
+            );
+            if (cUrl) cloudStorageUrl = cUrl;
+          } catch {
+            // Non-blocking fallback
+          }
+        }
+
+        const pushIdx = updatedFiles.length;
         updatedFiles.push({
           fieldName: `extra_doc_${Date.now()}_${i}`,
           label: extra.label || 'Dokumen Tambahan',
@@ -477,8 +541,32 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
           googleDriveViewUrl: gasViewUrl,
           googleDriveDownloadUrl: gasDownloadUrl,
           fileChunkId: chunkId,
-          fileChunkCount: chunkCount
+          fileChunkCount: chunkCount,
+          cloudStorageUrl
         });
+        touchedIndices.push(pushIdx);
+      }
+
+      // Validasi keutuhan berkas perbaikan sebelum menyimpan
+      const failedRevisedFiles = touchedIndices
+        .map((idx) => updatedFiles[idx])
+        .filter(
+          (f) =>
+            f &&
+            !f.supabaseStorageUrl &&
+            !f.googleDriveViewUrl &&
+            !f.fileChunkId &&
+            !f.cloudStorageUrl &&
+            !(f.dataUrl && f.dataUrl.length > 50 && f.dataUrl.length <= 250000)
+        );
+
+      if (failedRevisedFiles.length > 0) {
+        const names = failedRevisedFiles.map((f) => f.fileName).join(', ');
+        const detail = uploadFailureReasons.length > 0 ? ` (${uploadFailureReasons[0]})` : '';
+        setRevisionError(
+          `Berkas perbaikan "${names}" gagal terunggah ke server penyimpanan${detail}. Silakan periksa sinyal internet lalu tekan tombol kirim perbaikan lagi.`
+        );
+        return;
       }
 
       setRevisionProgressText('Menyimpan pembaruan ke basis data sistem MALA\'BIRI...');
@@ -492,13 +580,14 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
         setActiveSubmission(result);
         setReplacementFiles({});
         setExtraFiles([]);
+        setRevisionError(null);
         setRevisionSuccessNotice(
           `Alhamdulillah! Berkas perbaikan berhasil diunggah dengan nomor tiket tetap "${result.id}". Status permohonan kini telah kembali beralih menjadi "Sedang Diverifikasi Petugas".`
         );
       }
     } catch (err: any) {
       console.error('Failed to submit revision:', err);
-      alert('Terjadi kendala saat mengirimkan berkas perbaikan. Silakan periksa koneksi internet Anda dan coba lagi.');
+      setRevisionError('Terjadi kendala saat mengirimkan berkas perbaikan. Silakan periksa koneksi internet Anda dan coba lagi.');
     } finally {
       setIsSubmittingRevision(false);
       setRevisionProgressText('');
@@ -860,23 +949,25 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
 
               {/* Existing Files Replacement Form */}
               {(() => {
-                const pureFiles = (activeSubmission.files || []).filter(isPureUploadedFile);
+                const pureFileEntries = (activeSubmission.files || [])
+                  .map((file, rawIdx) => ({ file, rawIdx }))
+                  .filter(({ file }) => isPureUploadedFile(file));
                 return (
               <div className="space-y-3">
                 <h5 className="text-xs font-bold text-slate-900 uppercase tracking-wider flex items-center justify-between">
                   <span>1. Pilih Dokumen yang Ingin Diganti / Diperbaiki:</span>
                   <span className="text-[11px] font-normal text-slate-500 lowercase">
-                    (tersedia {pureFiles.length} berkas upload terlampir)
+                    (tersedia {pureFileEntries.length} berkas upload terlampir)
                   </span>
                 </h5>
 
                 <div className="space-y-2.5">
-                  {pureFiles.map((file, fIdx) => {
-                    const replacement = replacementFiles[fIdx];
+                  {pureFileEntries.map(({ file, rawIdx }, fIdx) => {
+                    const replacement = replacementFiles[rawIdx];
 
                     return (
                       <div
-                        key={fIdx}
+                        key={rawIdx}
                         className={`p-3.5 rounded-xl border transition-all text-xs ${
                           replacement
                             ? 'bg-emerald-50/90 border-emerald-300 ring-1 ring-emerald-500/20'
@@ -911,7 +1002,7 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
                             {replacement ? (
                               <button
                                 type="button"
-                                onClick={() => handleRemoveReplacementFile(fIdx)}
+                                onClick={() => handleRemoveReplacementFile(rawIdx)}
                                 className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 font-semibold text-xs border border-rose-200 flex items-center gap-1 transition-colors cursor-pointer"
                               >
                                 <X className="w-3.5 h-3.5" />
@@ -924,7 +1015,7 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
                                 <input
                                   type="file"
                                   accept=".pdf,.doc,.docx,.jpg,.jpeg,.png"
-                                  onChange={(e) => handleSelectReplacementFile(fIdx, e)}
+                                  onChange={(e) => handleSelectReplacementFile(rawIdx, e)}
                                   className="hidden"
                                 />
                               </label>
@@ -1038,6 +1129,17 @@ export const TrackingView: React.FC<TrackingViewProps> = ({
                   className="w-full px-3.5 py-2.5 rounded-xl bg-white border border-slate-300 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-600"
                 />
               </div>
+
+              {/* Revision Upload Error Banner */}
+              {revisionError && (
+                <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs flex items-start gap-2.5 shadow-xs">
+                  <AlertCircle className="w-4 h-4 text-rose-600 flex-shrink-0 mt-0.5" />
+                  <div className="flex-1 space-y-0.5">
+                    <strong className="block font-bold">Unggahan Perbaikan Belum Berhasil</strong>
+                    <p className="leading-relaxed text-rose-800">{revisionError}</p>
+                  </div>
+                </div>
+              )}
 
               {/* Submit Revision Button */}
               <div className="pt-2 flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 border-t border-rose-200">

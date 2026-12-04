@@ -52,6 +52,8 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
   const [completedSubmission, setCompletedSubmission] = useState<SubmissionRecord | null>(null);
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
   const [uploadProgressText, setUploadProgressText] = useState<string>('');
+  const [submitError, setSubmitError] = useState<string>('');
+  const [isReadingFiles, setIsReadingFiles] = useState(false);
   const [rawFilesMap, setRawFilesMap] = useState<Record<string, File>>({});
 
   const handleInputChange = (fieldId: string, value: any) => {
@@ -75,55 +77,62 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
     const files = e.target.files;
     if (!files || files.length === 0) return;
 
+    setSubmitError('');
+    setIsReadingFiles(true);
     const currentFiles = uploadedFiles[fieldId] || [];
     const newFilesList: UploadedFileInfo[] = [...currentFiles];
 
-    for (let i = 0; i < files.length; i++) {
-      const file = files[i];
-      const sizeMB = file.size / (1024 * 1024);
+    try {
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        const sizeMB = file.size / (1024 * 1024);
 
-      if (sizeMB > maxSizeMB) {
-        alert(`Ukuran file "${file.name}" (${sizeMB.toFixed(2)} MB) melebihi batas maksimal ${maxSizeMB} MB.`);
-        continue;
+        if (sizeMB > maxSizeMB) {
+          alert(`Ukuran file "${file.name}" (${sizeMB.toFixed(2)} MB) melebihi batas maksimal ${maxSizeMB} MB.`);
+          continue;
+        }
+
+        if (newFilesList.length >= maxFiles) {
+          alert(`Maksimal file untuk ${label} adalah ${maxFiles} file.`);
+          break;
+        }
+
+        let dataUrl: string | undefined = undefined;
+        try {
+          dataUrl = await readFileAsDataURL(file);
+        } catch (err) {
+          console.warn('Could not generate dataUrl for file:', err);
+        }
+
+        const fileKey = `${fieldId}_${file.name}_${file.size}`;
+        setRawFilesMap(prev => ({ ...prev, [fileKey]: file }));
+
+        newFilesList.push({
+          fieldName: fieldId,
+          label,
+          fileName: file.name,
+          fileSize: file.size,
+          fileType: file.type || 'application/octet-stream',
+          uploadedAt: new Date().toISOString(),
+          dataUrl
+        });
       }
 
-      if (newFilesList.length >= maxFiles) {
-        alert(`Maksimal file untuk ${label} adalah ${maxFiles} file.`);
-        break;
+      setUploadedFiles(prev => ({
+        ...prev,
+        [fieldId]: newFilesList
+      }));
+
+      if (formErrors[fieldId]) {
+        setFormErrors(prev => {
+          const copy = { ...prev };
+          delete copy[fieldId];
+          return copy;
+        });
       }
-
-      let dataUrl: string | undefined = undefined;
-      try {
-        dataUrl = await readFileAsDataURL(file);
-      } catch (err) {
-        console.warn('Could not generate dataUrl for file:', err);
-      }
-
-      const fileKey = `${fieldId}_${file.name}_${file.size}`;
-      setRawFilesMap(prev => ({ ...prev, [fileKey]: file }));
-
-      newFilesList.push({
-        fieldName: fieldId,
-        label,
-        fileName: file.name,
-        fileSize: file.size,
-        fileType: file.type || 'application/octet-stream',
-        uploadedAt: new Date().toISOString(),
-        dataUrl
-      });
-    }
-
-    setUploadedFiles(prev => ({
-      ...prev,
-      [fieldId]: newFilesList
-    }));
-
-    if (formErrors[fieldId]) {
-      setFormErrors(prev => {
-        const copy = { ...prev };
-        delete copy[fieldId];
-        return copy;
-      });
+    } finally {
+      setIsReadingFiles(false);
+      e.target.value = '';
     }
   };
 
@@ -181,6 +190,9 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isReadingFiles || isSubmitting) return;
+    setSubmitError('');
+
     if (!validateForm()) {
       // scroll to top of modal
       return;
@@ -190,11 +202,11 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
     setUploadProgressText('Mempersiapkan pengiriman berkas...');
 
     try {
-      // Compile all uploaded files into flat list
+      // Compile all uploaded files into flat list (cloning to keep local state clean)
       const allFiles: UploadedFileInfo[] = [];
       Object.values(uploadedFiles).forEach((fileList: UploadedFileInfo[]) => {
         if (Array.isArray(fileList)) {
-          fileList.forEach(f => allFiles.push(f));
+          fileList.forEach(f => allFiles.push({ ...f }));
         }
       });
 
@@ -218,6 +230,7 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
 
       // Simpan referensi promise Drive latar belakang bila Supabase sudah sukses duluan
       const pendingBackgroundDriveUpdates: Array<Promise<{ index: number; gasResult: { fileId: string; viewUrl: string; downloadUrl: string } | null }>> = [];
+      const uploadFailureReasons: string[] = [];
 
       // Store files across fast cloud channels (Supabase Storage + Apps Script paralel -> Chunked Firestore fallback)
       if (allFiles.length > 0) {
@@ -245,21 +258,40 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
               setUploadProgressText(`Menyimpan ke Google Drive Kantor (${i + 1}/${allFiles.length}): ${fileInfo.fileName}...`);
             }
 
-            const supaPromise = (supabaseReady && blobToUpload)
-              ? withTimeout(
-                  uploadFileToSupabaseStorage(
-                    blobToUpload,
-                    submissionId,
-                    fileInfo.fileName,
-                    fileInfo.fieldName
-                  ).catch((supaErr) => {
-                    console.warn(`Supabase Storage upload notice for ${fileInfo.fileName}:`, supaErr);
+            const uploadToSupabaseWithRetry = async () => {
+              if (!supabaseReady || !blobToUpload) return null;
+              for (let attempt = 1; attempt <= 2; attempt++) {
+                try {
+                  const res = await withTimeout(
+                    uploadFileToSupabaseStorage(
+                      blobToUpload,
+                      submissionId,
+                      fileInfo.fileName,
+                      fileInfo.fieldName
+                    ),
+                    45000,
+                    '__TIMEOUT__' as any
+                  );
+                  if (res === '__TIMEOUT__') {
+                    if (attempt === 1) {
+                      setUploadProgressText(`Koneksi lambat, mencoba ulang unggah ${fileInfo.fileName}...`);
+                      continue;
+                    }
+                    uploadFailureReasons.push(`${fileInfo.fileName}: waktu unggah ke Supabase habis`);
                     return null;
-                  }),
-                  20000,
-                  null
-                )
-              : Promise.resolve(null);
+                  }
+                  if (res) return res;
+                } catch (supaErr: any) {
+                  console.warn(`Supabase Storage upload attempt ${attempt} notice for ${fileInfo.fileName}:`, supaErr);
+                  if (attempt === 2) {
+                    uploadFailureReasons.push(`${fileInfo.fileName}: ${supaErr?.message || 'gagal upload ke Supabase'}`);
+                  }
+                }
+              }
+              return null;
+            };
+
+            const supaPromise = uploadToSupabaseWithRetry();
 
             const gasRawPromise = (gasUrl && fileInfo.dataUrl)
               ? withTimeout(
@@ -274,7 +306,7 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
                     console.warn(`Apps Script upload note for ${fileInfo.fileName}:`, gasErr);
                     return null as any;
                   }),
-                  15000,
+                  20000,
                   null as any
                 )
               : Promise.resolve(null);
@@ -314,7 +346,7 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
                     fileInfo.fileType,
                     fileInfo.dataUrl
                   ),
-                  8000,
+                  20000,
                   0
                 );
                 if (count > 0) {
@@ -336,7 +368,7 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
                     fileInfo.fileName,
                     fileInfo.fieldName
                   ),
-                  8000,
+                  12000,
                   ''
                 );
                 if (cloudUrl) {
@@ -395,6 +427,28 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
           } catch (driveErr) {
             console.warn('Drive sync notice:', driveErr);
           }
+        }
+      }
+
+      // VALIDASI KETAT KEUTUHAN BERKAS: Jangan pernah membuat tiket dengan "0 File Upload" jika pemohon melampirkan file!
+      if (allFiles.length > 0) {
+        const failedFiles = allFiles.filter(
+          (f) =>
+            !f.supabaseStorageUrl &&
+            !f.googleDriveViewUrl &&
+            !f.fileChunkId &&
+            !f.cloudStorageUrl &&
+            !(f.dataUrl && f.dataUrl.length > 50 && f.dataUrl.length <= 250000)
+        );
+        if (failedFiles.length > 0) {
+          const names = failedFiles.map((f) => f.fileName).join(', ');
+          const detail = uploadFailureReasons.length > 0 ? ` (${uploadFailureReasons[0]})` : '';
+          setSubmitError(
+            `Berkas "${names}" gagal terunggah ke server penyimpanan${detail}. Data belum dikirim agar tidak masuk sebagai 0 file. Silakan periksa sinyal internet lalu tekan "Kirim Permohonan Online" lagi.`
+          );
+          setIsSubmitting(false);
+          setUploadProgressText('');
+          return;
         }
       }
 
@@ -887,6 +941,17 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
                 </p>
               </div>
 
+              {/* Error Banner jika file gagal terunggah */}
+              {submitError && (
+                <div className="p-3.5 rounded-lg bg-rose-50 border border-rose-300 flex items-start gap-2.5 text-xs text-rose-900 animate-in fade-in">
+                  <AlertCircle className="w-4 h-4 text-rose-600 flex-shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <p className="font-bold">Unggahan Berkas Belum Berhasil</p>
+                    <p className="leading-relaxed">{submitError}</p>
+                  </div>
+                </div>
+              )}
+
               {/* Submit Buttons */}
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 pt-4 border-t border-slate-200">
                 {uploadProgressText ? (
@@ -913,13 +978,18 @@ export const ServiceFormModal: React.FC<ServiceFormModalProps> = ({
 
                   <button
                     type="submit"
-                    disabled={isSubmitting}
+                    disabled={isSubmitting || isReadingFiles}
                     className="px-5 py-2 rounded-lg text-xs font-bold text-white bg-emerald-700 hover:bg-emerald-800 shadow-sm flex items-center justify-center gap-2 transition-colors disabled:opacity-50 cursor-pointer"
                   >
                     {isSubmitting ? (
                       <>
                         <span className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
                         <span>{uploadProgressText || 'Memproses Permohonan...'}</span>
+                      </>
+                    ) : isReadingFiles ? (
+                      <>
+                        <span className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin"></span>
+                        <span>Membaca Berkas...</span>
                       </>
                     ) : (
                       <>

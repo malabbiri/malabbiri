@@ -39,7 +39,8 @@ function stripHeavyDataUrlsFromFiles(files: UploadedFileInfo[] = []): UploadedFi
   return files.map((f) => {
     const copy = { ...f };
     // Jangan simpan payload base64 besar ke JSONB PostgreSQL karena file fisik sudah ada di Storage Bucket / Drive / Chunks
-    if (copy.dataUrl && copy.dataUrl.length > 60000) {
+    const hasCloudRef = Boolean(copy.supabaseStorageUrl || copy.googleDriveViewUrl || copy.cloudStorageUrl || copy.fileChunkId);
+    if (copy.dataUrl && (hasCloudRef || copy.dataUrl.length > 250000)) {
       delete copy.dataUrl;
     }
     return copy;
