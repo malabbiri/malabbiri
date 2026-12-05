@@ -271,6 +271,23 @@ export async function deleteSubmissionsBatchFromSupabase(ids: string[]): Promise
   return allOk;
 }
 
+export async function deleteFilesFromSupabaseStorage(paths: string[]): Promise<void> {
+  const client = getSupabaseClient();
+  const cleanPaths = Array.from(new Set((paths || []).filter((p) => typeof p === 'string' && p.trim().length > 0)));
+  if (!client || cleanPaths.length === 0) return;
+
+  const bucket = getSupabaseBucketName();
+  const chunkSize = 100;
+  for (let i = 0; i < cleanPaths.length; i += chunkSize) {
+    const slice = cleanPaths.slice(i, i + chunkSize);
+    try {
+      await client.storage.from(bucket).remove(slice);
+    } catch (err) {
+      console.warn('Supabase storage batch delete notice:', err);
+    }
+  }
+}
+
 export async function upsertSurveyToSupabase(survey: SurveyRecord): Promise<boolean> {
   const client = getSupabaseClient();
   if (!client) return false;

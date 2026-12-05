@@ -1,6 +1,7 @@
 import { 
   collection, 
   doc, 
+  getDoc,
   setDoc, 
   getDocs, 
   getDocsFromServer,
@@ -27,6 +28,7 @@ import {
   fetchSubmissionsFromSupabase,
   deleteSubmissionFromSupabase,
   deleteSubmissionsBatchFromSupabase,
+  deleteFilesFromSupabaseStorage,
   upsertSurveyToSupabase,
   fetchSurveysFromSupabase,
   subscribeToSupabaseRealtime
@@ -35,15 +37,67 @@ import {
 const SUBMISSIONS_KEY = 'malabbiri_submissions_v3';
 const SURVEYS_KEY = 'malabbiri_surveys_v3';
 const DELETED_IDS_KEY = 'malabbiri_deleted_ids_v1';
+const DELETED_FINGERPRINTS_KEY = 'malabbiri_deleted_fingerprints_v1';
+const PENDING_LOCAL_SYNC_KEY = 'malabbiri_pending_sync_ids_v1';
+const DELETED_REGISTRY_DOC_ID = 'deleted_registry';
 
-function getDeletedSubmissionIds(): Set<string> {
+function stableHashHex(input: string): string {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x811c9dc5 ^ 0x9e3779b9;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i);
+    h1 ^= ch;
+    h1 = Math.imul(h1, 0x01000193);
+    h2 ^= ch + (i & 0xff);
+    h2 = Math.imul(h2, 0x01000193);
+  }
+  return `${(h1 >>> 0).toString(16).padStart(8, '0')}${(h2 >>> 0).toString(16).padStart(8, '0')}`.toUpperCase();
+}
+
+export function generateStableSheetSubmissionId(seedParts: Array<string | undefined | null>): string {
+  const normalized = seedParts
+    .map((p) => (p || '').toString().trim().toLowerCase())
+    .join('|');
+  const hash = stableHashHex(normalized || String(Date.now()));
+  return `GS-${hash.slice(0, 10)}`;
+}
+
+export function getSubmissionFingerprint(sub: Partial<SubmissionRecord> | null | undefined): string | null {
+  if (!sub) return null;
+  const parsedDate = parseDateSafe(sub.submittedAt);
+  if (isNaN(parsedDate.getTime())) return null;
+
+  const isoMinute = parsedDate.toISOString().slice(0, 16);
+  const serviceTitle = (sub.serviceTitle || '').trim().toLowerCase();
+  const applicantName = (sub.applicantName || '').trim().toLowerCase();
+  const phoneDigits = (sub.phone || '').replace(/\D/g, '');
+
+  const hasValidName =
+    Boolean(applicantName) &&
+    applicantName !== '-' &&
+    applicantName !== 'pemohon layanan' &&
+    !isLooksLikeServiceName(applicantName, serviceTitle);
+  const hasValidPhone =
+    phoneDigits.length >= 8 &&
+    phoneDigits !== '081234567890' &&
+    !isTimestampOrDateString(sub.phone);
+
+  if (!hasValidName && !hasValidPhone) {
+    return null;
+  }
+
+  const identity = hasValidName ? applicantName : phoneDigits;
+  return `FP-${stableHashHex(`${isoMinute}|${serviceTitle}|${identity}`)}`;
+}
+
+function readLocalStringSet(key: string): Set<string> {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      const raw = localStorage.getItem(DELETED_IDS_KEY);
+      const raw = localStorage.getItem(key);
       if (raw) {
         const arr = JSON.parse(raw);
         if (Array.isArray(arr)) {
-          return new Set(arr.map((id) => String(id).toUpperCase()));
+          return new Set(arr.map((v) => String(v).toUpperCase()).filter(Boolean));
         }
       }
     }
@@ -53,33 +107,187 @@ function getDeletedSubmissionIds(): Set<string> {
   return new Set<string>();
 }
 
-function markSubmissionIdsDeleted(ids: string[]): void {
-  if (!ids || ids.length === 0) return;
+function writeLocalStringSet(key: string, set: Set<string>, limit: number = 4000): void {
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      const set = getDeletedSubmissionIds();
-      ids.forEach((id) => {
-        if (id) set.add(id.toUpperCase());
-      });
-      const bounded = Array.from(set).slice(-5000);
-      localStorage.setItem(DELETED_IDS_KEY, JSON.stringify(bounded));
+      const bounded = Array.from(set).slice(-limit);
+      localStorage.setItem(key, JSON.stringify(bounded));
     }
   } catch {
     // ignore
   }
 }
 
+function getDeletedSubmissionIds(): Set<string> {
+  return readLocalStringSet(DELETED_IDS_KEY);
+}
+
+function getDeletedFingerprints(): Set<string> {
+  return readLocalStringSet(DELETED_FINGERPRINTS_KEY);
+}
+
+function getPendingLocalSyncIds(): Set<string> {
+  return readLocalStringSet(PENDING_LOCAL_SYNC_KEY);
+}
+
+function markPendingLocalSyncId(id: string): void {
+  if (!id) return;
+  const set = getPendingLocalSyncIds();
+  set.add(id.toUpperCase());
+  writeLocalStringSet(PENDING_LOCAL_SYNC_KEY, set, 200);
+}
+
+function clearPendingLocalSyncIds(ids: string[]): void {
+  if (!ids || ids.length === 0) return;
+  const set = getPendingLocalSyncIds();
+  let changed = false;
+  ids.forEach((id) => {
+    if (id && set.delete(id.toUpperCase())) changed = true;
+  });
+  if (changed) {
+    writeLocalStringSet(PENDING_LOCAL_SYNC_KEY, set, 200);
+  }
+}
+
+function isSubmissionDeleted(
+  sub: Partial<SubmissionRecord> | null | undefined,
+  deletedIds?: Set<string>,
+  deletedFingerprints?: Set<string>
+): boolean {
+  if (!sub || !sub.id) return false;
+  const ids = deletedIds || getDeletedSubmissionIds();
+  if (ids.has(sub.id.toUpperCase())) return true;
+  const fps = deletedFingerprints || getDeletedFingerprints();
+  if (fps.size > 0) {
+    const fp = getSubmissionFingerprint(sub);
+    if (fp && fps.has(fp.toUpperCase())) return true;
+  }
+  return false;
+}
+
+function filterDeletedSubmissions(list: SubmissionRecord[]): SubmissionRecord[] {
+  const deletedIds = getDeletedSubmissionIds();
+  const deletedFps = getDeletedFingerprints();
+  if (deletedIds.size === 0 && deletedFps.size === 0) return list;
+  return list.filter((s) => !isSubmissionDeleted(s, deletedIds, deletedFps));
+}
+
+function markSubmissionsDeletedLocally(ids: string[], fingerprints: string[] = []): { ids: string[]; fingerprints: string[] } {
+  const idSet = getDeletedSubmissionIds();
+  ids.forEach((id) => {
+    if (id) idSet.add(id.toUpperCase());
+  });
+  writeLocalStringSet(DELETED_IDS_KEY, idSet, 4000);
+
+  const fpSet = getDeletedFingerprints();
+  fingerprints.forEach((fp) => {
+    if (fp) fpSet.add(fp.toUpperCase());
+  });
+  writeLocalStringSet(DELETED_FINGERPRINTS_KEY, fpSet, 4000);
+
+  clearPendingLocalSyncIds(ids);
+  return {
+    ids: Array.from(idSet).slice(-4000),
+    fingerprints: Array.from(fpSet).slice(-4000)
+  };
+}
+
 function unmarkSubmissionIdDeleted(id: string): void {
   if (!id) return;
-  try {
-    if (typeof window !== 'undefined' && window.localStorage) {
-      const set = getDeletedSubmissionIds();
-      if (set.delete(id.toUpperCase())) {
-        localStorage.setItem(DELETED_IDS_KEY, JSON.stringify(Array.from(set)));
+  const set = getDeletedSubmissionIds();
+  if (set.delete(id.toUpperCase())) {
+    writeLocalStringSet(DELETED_IDS_KEY, set, 4000);
+  }
+}
+
+let cloudRegistryLoaded = false;
+let cloudRegistryPromise: Promise<void> | null = null;
+
+export async function loadDeletedRegistryFromCloud(forceRefresh: boolean = false): Promise<void> {
+  if (cloudRegistryLoaded && !forceRefresh) return;
+  if (cloudRegistryPromise && !forceRefresh) return cloudRegistryPromise;
+
+  cloudRegistryPromise = (async () => {
+    try {
+      const snap = await Promise.race([
+        getDoc(doc(db, 'app_settings', DELETED_REGISTRY_DOC_ID)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
+      ]);
+      if (snap && snap.exists()) {
+        const data = snap.data() as { ids?: string[]; fingerprints?: string[] };
+        const remoteIds = Array.isArray(data?.ids) ? data.ids : [];
+        const remoteFps = Array.isArray(data?.fingerprints) ? data.fingerprints : [];
+        if (remoteIds.length > 0 || remoteFps.length > 0) {
+          markSubmissionsDeletedLocally(remoteIds, remoteFps);
+          const beforeLen = cachedSubmissions.length;
+          const filtered = filterDeletedSubmissions(cachedSubmissions);
+          if (filtered.length !== beforeLen) {
+            cachedSubmissions = filtered;
+            try {
+              localStorage.setItem(SUBMISSIONS_KEY, JSON.stringify(filtered));
+            } catch {
+              // ignore
+            }
+            notifySubmissionsListeners();
+          }
+        }
       }
+      cloudRegistryLoaded = true;
+    } catch {
+      // Non-blocking fallback to local tombstones
+    } finally {
+      cloudRegistryPromise = null;
     }
-  } catch {
-    // ignore
+  })();
+
+  return cloudRegistryPromise;
+}
+
+async function persistDeletedRegistryToCloud(newIds: string[], newFingerprints: string[]): Promise<void> {
+  try {
+    // Merge with latest cloud registry so concurrent devices don't clobber each other
+    let mergedIds = getDeletedSubmissionIds();
+    let mergedFps = getDeletedFingerprints();
+    try {
+      const snap = await Promise.race([
+        getDoc(doc(db, 'app_settings', DELETED_REGISTRY_DOC_ID)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
+      ]);
+      if (snap && snap.exists()) {
+        const data = snap.data() as { ids?: string[]; fingerprints?: string[] };
+        if (Array.isArray(data?.ids)) {
+          data.ids.forEach((id) => id && mergedIds.add(String(id).toUpperCase()));
+        }
+        if (Array.isArray(data?.fingerprints)) {
+          data.fingerprints.forEach((fp) => fp && mergedFps.add(String(fp).toUpperCase()));
+        }
+      }
+    } catch {
+      // ignore read failure and write local merged set
+    }
+
+    newIds.forEach((id) => id && mergedIds.add(id.toUpperCase()));
+    newFingerprints.forEach((fp) => fp && mergedFps.add(fp.toUpperCase()));
+
+    const finalIds = Array.from(mergedIds).slice(-4000);
+    const finalFps = Array.from(mergedFps).slice(-4000);
+    writeLocalStringSet(DELETED_IDS_KEY, new Set(finalIds), 4000);
+    writeLocalStringSet(DELETED_FINGERPRINTS_KEY, new Set(finalFps), 4000);
+
+    await Promise.race([
+      setDoc(
+        doc(db, 'app_settings', DELETED_REGISTRY_DOC_ID),
+        {
+          ids: finalIds,
+          fingerprints: finalFps,
+          updatedAt: new Date().toISOString()
+        },
+        { merge: true }
+      ),
+      new Promise<void>((resolve) => setTimeout(resolve, 4000))
+    ]);
+  } catch (err) {
+    console.warn('Could not sync deleted registry to cloud:', err);
   }
 }
 
@@ -536,7 +744,7 @@ try {
     if (rawSubs) {
       const parsed: SubmissionRecord[] = JSON.parse(rawSubs);
       if (parsed && parsed.length > 0) {
-        cachedSubmissions = parsed.map(repairSubmissionFields);
+        cachedSubmissions = filterDeletedSubmissions(parsed.map(repairSubmissionFields));
       } else {
         cachedSubmissions = INITIAL_SUBMISSIONS.map(repairSubmissionFields);
         try {
@@ -560,7 +768,7 @@ try {
 
     const rawDb = localStorage.getItem(RAW_DB_SUBMISSIONS_KEY);
     if (rawDb) {
-      cachedRawDbSubmissions = JSON.parse(rawDb);
+      cachedRawDbSubmissions = filterDeletedSubmissions(JSON.parse(rawDb));
     }
   }
 } catch (err) {
@@ -568,14 +776,15 @@ try {
 }
 
 export function getStoredRawDbSubmissions(): SubmissionRecord[] {
-  return [...cachedRawDbSubmissions];
+  return filterDeletedSubmissions([...cachedRawDbSubmissions]);
 }
 
 export function saveRawDbSubmissions(list: SubmissionRecord[]): void {
-  cachedRawDbSubmissions = list;
+  const cleanList = filterDeletedSubmissions(list || []);
+  cachedRawDbSubmissions = cleanList;
   try {
     if (typeof window !== 'undefined' && window.localStorage) {
-      const lightList = list.slice(0, 1500).map(s => ({
+      const lightList = cleanList.slice(0, 1500).map(s => ({
         ...s,
         files: (s.files || []).map(f => {
           const c = { ...f };
@@ -713,14 +922,16 @@ function mergeFileLists(primaryFiles: UploadedFileInfo[] = [], secondaryFiles: U
 
 function mergeSubmissionLists(baseList: SubmissionRecord[], incomingList: SubmissionRecord[]): SubmissionRecord[] {
   const mergedMap = new Map<string, SubmissionRecord>();
+  const deletedIds = getDeletedSubmissionIds();
+  const deletedFps = getDeletedFingerprints();
 
   baseList.forEach((item) => {
-    if (!item?.id) return;
+    if (!item?.id || isSubmissionDeleted(item, deletedIds, deletedFps)) return;
     mergedMap.set(item.id.toUpperCase(), repairSubmissionFields(item));
   });
 
   incomingList.forEach((rawIncoming) => {
-    if (!rawIncoming?.id) return;
+    if (!rawIncoming?.id || isSubmissionDeleted(rawIncoming, deletedIds, deletedFps)) return;
     const incoming = repairSubmissionFields(rawIncoming);
     const key = incoming.id.toUpperCase();
     const existing = mergedMap.get(key);
@@ -750,9 +961,10 @@ function mergeSubmissionLists(baseList: SubmissionRecord[], incomingList: Submis
 }
 
 function persistLightLocalCache(combinedList: SubmissionRecord[]) {
-  cachedSubmissions = combinedList;
+  const cleanCombined = filterDeletedSubmissions(combinedList);
+  cachedSubmissions = cleanCombined;
   try {
-    const lightCombined = combinedList.map((sub) => ({
+    const lightCombined = cleanCombined.map((sub) => ({
       ...sub,
       files: (sub.files || []).map((f) => {
         const copy = { ...f };
@@ -777,12 +989,13 @@ function bindSupabaseRealtimeChannel() {
   unsubscribeSupabaseRealtime = subscribeToSupabaseRealtime(
     () => {
       fetchSubmissionsFromSupabase().then((supaList) => {
-        if (supaList.length > 0) {
-          const deletedIds = getDeletedSubmissionIds();
-          const filteredSupa = supaList.filter((s) => s?.id && !deletedIds.has(s.id.toUpperCase()));
-          const combined = mergeSubmissionLists(cachedSubmissions, filteredSupa);
-          persistLightLocalCache(combined);
-        }
+        const filteredSupa = filterDeletedSubmissions(supaList);
+        const pendingIds = getPendingLocalSyncIds();
+        const retainedLocal = cachedSubmissions.filter(
+          (s) => s?.id && pendingIds.has(s.id.toUpperCase())
+        );
+        const combined = mergeSubmissionLists(retainedLocal, filteredSupa);
+        persistLightLocalCache(combined);
       }).catch(() => {});
     },
     () => {
@@ -812,15 +1025,18 @@ export function initFirestoreSync() {
   const submissionsRef = collection(db, 'submissions');
   const surveysRef = collection(db, 'surveys');
 
+  // Muat daftar ID/sidik jari permohonan yang sudah dihapus dari Cloud agar tidak pernah hidup kembali lintas perangkat
+  loadDeletedRegistryFromCloud().catch(() => {});
+
   // Muat konfigurasi Supabase dari Cloud & sinkronkan bila aktif
-  loadSupabaseConfigFromCloud().then((cfg) => {
+  loadSupabaseConfigFromCloud().then(async (cfg) => {
     if (cfg && cfg.enabled) {
+      await loadDeletedRegistryFromCloud().catch(() => {});
       bindSupabaseRealtimeChannel();
       fetchSubmissionsFromSupabase().then((supaList) => {
         if (supaList.length > 0) {
-          const deletedIds = getDeletedSubmissionIds();
-          const filteredSupa = supaList.filter((s) => s?.id && !deletedIds.has(s.id.toUpperCase()));
-          const combined = mergeSubmissionLists(cachedSubmissions, filteredSupa);
+          const filteredSupa = filterDeletedSubmissions(supaList);
+          const combined = mergeSubmissionLists(filterDeletedSubmissions(cachedSubmissions), filteredSupa);
           persistLightLocalCache(combined);
         }
       }).catch(() => {});
@@ -832,9 +1048,8 @@ export function initFirestoreSync() {
       bindSupabaseRealtimeChannel();
       fetchSubmissionsFromSupabase().then((supaList) => {
         if (supaList.length > 0) {
-          const deletedIds = getDeletedSubmissionIds();
-          const filteredSupa = supaList.filter((s) => s?.id && !deletedIds.has(s.id.toUpperCase()));
-          const combined = mergeSubmissionLists(cachedSubmissions, filteredSupa);
+          const filteredSupa = filterDeletedSubmissions(supaList);
+          const combined = mergeSubmissionLists(filterDeletedSubmissions(cachedSubmissions), filteredSupa);
           persistLightLocalCache(combined);
         }
       }).catch(() => {});
@@ -856,10 +1071,11 @@ export function initFirestoreSync() {
           qSubmissions,
           (snapshot) => {
             const deletedIds = getDeletedSubmissionIds();
+            const deletedFps = getDeletedFingerprints();
             const remoteList: SubmissionRecord[] = [];
             snapshot.forEach((d) => {
               const item = d.data() as SubmissionRecord;
-              if (item?.id && !deletedIds.has(item.id.toUpperCase())) {
+              if (item?.id && !isSubmissionDeleted(item, deletedIds, deletedFps)) {
                 remoteList.push(item);
               }
             });
@@ -877,13 +1093,22 @@ export function initFirestoreSync() {
               });
             });
 
-            // CRITICAL: Jangan pernah menghapus permohonan lokal yang baru dibuat sebelum Firestore snapshot selesai menulis
+            // HANYA pertahankan/kirim ulang permohonan yang benar-benar BARU dibuat di perangkat ini (pendingLocalSyncIds),
+            // JANGAN pernah mengirim ulang data cache lama perangkat lain yang sudah dihapus oleh petugas!
             const remoteIds = new Set(remoteList.map((s) => s.id.toUpperCase()));
+            clearPendingLocalSyncIds(Array.from(remoteIds));
+            const pendingIds = getPendingLocalSyncIds();
             const localUnsynced = cachedSubmissions
-              .filter((s) => s && s.id && !remoteIds.has(s.id.toUpperCase()))
+              .filter(
+                (s) =>
+                  s &&
+                  s.id &&
+                  !remoteIds.has(s.id.toUpperCase()) &&
+                  pendingIds.has(s.id.toUpperCase()) &&
+                  !isSubmissionDeleted(s, deletedIds, deletedFps)
+              )
               .map(repairSubmissionFields);
 
-            // Upload permohonan lokal yang belum tersimpan di Firestore ke cloud (maksimal 5 item di background)
             localUnsynced.slice(0, 5).forEach((unsyncedSub) => {
               try {
                 const safeData = sanitizeForFirestore(unsyncedSub);
@@ -893,21 +1118,7 @@ export function initFirestoreSync() {
 
             const combinedList = mergeSubmissionLists(localUnsynced, mergedList);
 
-            cachedSubmissions = combinedList;
-            try {
-              const lightCombined = combinedList.map((sub) => ({
-                ...sub,
-                files: (sub.files || []).map((f) => {
-                  const copy = { ...f };
-                  delete copy.dataUrl;
-                  return copy;
-                })
-              }));
-              localStorage.setItem(SUBMISSIONS_KEY, JSON.stringify(lightCombined));
-            } catch (e) {
-              // ignore
-            }
-            notifySubmissionsListeners();
+            persistLightLocalCache(combinedList);
           },
           (error) => {
             try {
@@ -992,12 +1203,15 @@ export function getStoredSubmissions(): SubmissionRecord[] {
  */
 export async function fetchSubmissionsDirectFromCloud(includeFirestore: boolean = false): Promise<SubmissionRecord[]> {
   try {
-    if (!isSupabaseConfigured()) {
-      await Promise.race([
-        loadSupabaseConfigFromCloud(),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
-      ]).catch(() => null);
-    }
+    await Promise.allSettled([
+      loadDeletedRegistryFromCloud(includeFirestore),
+      !isSupabaseConfigured()
+        ? Promise.race([
+            loadSupabaseConfigFromCloud(),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
+          ]).catch(() => null)
+        : Promise.resolve(null)
+    ]);
 
     const supabaseReady = isSupabaseConfigured();
     const shouldQueryFirestore = includeFirestore || !supabaseReady;
@@ -1021,19 +1235,28 @@ export async function fetchSubmissionsDirectFromCloud(includeFirestore: boolean 
         ? supabaseRes.value
         : [];
 
-    if (firestoreList.length > 0 || supabaseList.length > 0) {
-      const deletedIds = getDeletedSubmissionIds();
-      const filteredFirestore = firestoreList.filter((s) => s?.id && !deletedIds.has(s.id.toUpperCase()));
-      const filteredSupabase = supabaseList.filter((s) => s?.id && !deletedIds.has(s.id.toUpperCase()));
+    const deletedIds = getDeletedSubmissionIds();
+    const deletedFps = getDeletedFingerprints();
+    const filteredFirestore = firestoreList.filter((s) => s?.id && !isSubmissionDeleted(s, deletedIds, deletedFps));
+    const filteredSupabase = supabaseList.filter((s) => s?.id && !isSubmissionDeleted(s, deletedIds, deletedFps));
+
+    if (firestoreList.length > 0 || supabaseList.length > 0 || supabaseReady) {
       const mergedRemote = mergeSubmissionLists(filteredFirestore, filteredSupabase);
-      const finalMerged = mergeSubmissionLists(cachedSubmissions, mergedRemote);
+      const pendingIds = getPendingLocalSyncIds();
+      const retainedLocal = cachedSubmissions.filter(
+        (s) =>
+          s?.id &&
+          !isSubmissionDeleted(s, deletedIds, deletedFps) &&
+          (pendingIds.has(s.id.toUpperCase()) || (!supabaseReady && firestoreList.length === 0))
+      );
+      const finalMerged = mergeSubmissionLists(retainedLocal, mergedRemote);
       persistLightLocalCache(finalMerged);
       return finalMerged;
     }
   } catch (err) {
     console.warn('Direct cloud fetch notice:', err);
   }
-  return [...cachedSubmissions];
+  return filterDeletedSubmissions([...cachedSubmissions]);
 }
 
 export function saveSubmissions(list: SubmissionRecord[]): void {
@@ -1127,6 +1350,7 @@ export async function createNewSubmission(
 
   // 2. Optimistically update local cache and notify immediately
   unmarkSubmissionIdDeleted(id);
+  markPendingLocalSyncId(id);
   const updated = [submission, ...cachedSubmissions.filter((item) => item.id.toUpperCase() !== id.toUpperCase())];
   saveSubmissions(updated);
 
@@ -1159,10 +1383,14 @@ export async function createNewSubmission(
     });
 
   // Tunggu Supabase selesai (maks 8s); untuk Firestore tunggu maksimal 4s jika Supabase aktif (atau 6s jika tidak)
-  const [supabaseSaved] = await Promise.all([
+  const [supabaseSaved, firestoreResult] = await Promise.all([
     supabasePromise,
     raceTimeout(firestoreWritePromise, supabaseEnabled ? 4000 : 6000, 'timeout' as const)
   ]);
+
+  if (supabaseSaved || firestoreResult === 'ok') {
+    clearPendingLocalSyncIds([id]);
+  }
 
   if (supabaseEnabled && !supabaseSaved) {
     // Pastikan tetap mencoba ulang sinkronisasi Supabase di latar belakang jika timeout sementara
@@ -1176,6 +1404,7 @@ export async function createNewSubmission(
  * Memperbarui data & tautan berkas permohonan ke Cloud (Supabase + Firestore)
  */
 export async function syncSubmissionRecordToCloud(submission: SubmissionRecord): Promise<void> {
+  if (isSubmissionDeleted(submission)) return;
   const index = cachedSubmissions.findIndex((item) => item.id.toUpperCase() === submission.id.toUpperCase());
   if (index >= 0) {
     cachedSubmissions[index] = submission;
@@ -1193,17 +1422,33 @@ export async function syncSubmissionRecordToCloud(submission: SubmissionRecord):
 
 export async function deleteSubmission(id: string): Promise<boolean> {
   const upperId = id.toUpperCase();
-  markSubmissionIdsDeleted([id]);
+  const target = cachedSubmissions.find((item) => item.id.toUpperCase() === upperId);
+  const fp = target ? getSubmissionFingerprint(target) : null;
+  const fingerprints = fp ? [fp] : [];
+  const storagePaths = (target?.files || [])
+    .map((f) => f.supabaseStoragePath)
+    .filter((p): p is string => Boolean(p));
+
+  markSubmissionsDeletedLocally([id], fingerprints);
   cachedSubmissions = cachedSubmissions.filter((item) => item.id.toUpperCase() !== upperId);
   saveSubmissions([...cachedSubmissions]);
   if (cachedRawDbSubmissions.length > 0) {
     saveRawDbSubmissions(cachedRawDbSubmissions.filter((item) => item.id.toUpperCase() !== upperId));
   }
 
-  // Delete from Supabase & Firestore
+  if (!isSupabaseConfigured()) {
+    await Promise.race([
+      loadSupabaseConfigFromCloud(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000))
+    ]).catch(() => null);
+  }
+
+  // Delete from Supabase (DB + Storage), Firestore, and persist tombstone to Cloud
   await Promise.allSettled([
     isSupabaseConfigured() ? deleteSubmissionFromSupabase(id) : Promise.resolve(false),
-    deleteDoc(doc(db, 'submissions', id))
+    isSupabaseConfigured() && storagePaths.length > 0 ? deleteFilesFromSupabaseStorage(storagePaths) : Promise.resolve(),
+    deleteDoc(doc(db, 'submissions', id)),
+    persistDeletedRegistryToCloud([id], fingerprints)
   ]);
   return true;
 }
@@ -1437,20 +1682,40 @@ export async function importOrSyncSubmissions(
     return { added: 0, updated: 0, total: cachedSubmissions.length };
   }
 
+  await loadDeletedRegistryFromCloud().catch(() => {});
   const deletedIds = getDeletedSubmissionIds();
+  const deletedFps = getDeletedFingerprints();
   let added = 0;
   let updated = 0;
   const currentMap = new Map<string, SubmissionRecord>();
-  cachedSubmissions.forEach(s => currentMap.set(s.id.toUpperCase(), s));
+  const currentFingerprintToKey = new Map<string, string>();
+  cachedSubmissions.forEach((s) => {
+    if (!s?.id || isSubmissionDeleted(s, deletedIds, deletedFps)) return;
+    const key = s.id.toUpperCase();
+    currentMap.set(key, s);
+    const fp = getSubmissionFingerprint(s);
+    if (fp) currentFingerprintToKey.set(fp, key);
+  });
 
   const itemsToPersist: SubmissionRecord[] = [];
 
   for (const rawItem of incomingSubmissions) {
     if (!rawItem.id) continue;
-    if (deletedIds.has(rawItem.id.toUpperCase())) continue;
     const item = repairSubmissionFields(rawItem);
+    if (isSubmissionDeleted(item, deletedIds, deletedFps)) continue;
+
     let key = item.id.toUpperCase();
+    const itemFp = getSubmissionFingerprint(item);
     let existing = currentMap.get(key);
+
+    // Jika baris Google Sheet tidak punya ID unik dan sudah cocok dengan sidik jari data yang ada, jangan duplikasi
+    if (!existing && itemFp && currentFingerprintToKey.has(itemFp)) {
+      const matchedKey = currentFingerprintToKey.get(itemFp)!;
+      existing = currentMap.get(matchedKey);
+      if (existing) {
+        key = matchedKey;
+      }
+    }
 
     // Jika nomor tiket sama tetapi nama pemohon berbeda nyata (bukan placeholder atau nama layanan),
     // berikan sub-identitas unik agar kedua pemohon tetap ada di sistem dan tidak saling tertimpa
@@ -1460,6 +1725,7 @@ export async function importOrSyncSubmissions(
         !isLooksLikeServiceName(item.applicantName, item.serviceTitle)) {
       key = `${key}-B`;
       item.id = key;
+      if (isSubmissionDeleted(item, deletedIds, deletedFps)) continue;
       existing = currentMap.get(key);
     }
 
@@ -1493,11 +1759,13 @@ export async function importOrSyncSubmissions(
         files: mergedFiles.filter(isPureUploadedFile)
       };
       currentMap.set(key, merged);
+      if (itemFp) currentFingerprintToKey.set(itemFp, key);
       updated++;
     } else {
       // Data baru dari Google Drive/Sheet: tambahkan ke sistem dengan validasi berkas upload murni
       const cleanItem = repairSubmissionFields(item);
       currentMap.set(key, cleanItem);
+      if (itemFp) currentFingerprintToKey.set(itemFp, key);
       added++;
       itemsToPersist.push(cleanItem);
     }
@@ -1506,15 +1774,16 @@ export async function importOrSyncSubmissions(
   const resultList = Array.from(currentMap.values());
   resultList.sort((a, b) => parseDateSafe(b.submittedAt).getTime() - parseDateSafe(a.submittedAt).getTime());
 
-  cachedSubmissions = resultList;
-  saveSubmissions(resultList);
-  notifySubmissionsListeners();
+  persistLightLocalCache(resultList);
 
-  // Sinkronisasi asinkron di latar belakang ke Firestore (tanpa memblokir thread atau UI aplikasi)
+  // Sinkronisasi asinkron di latar belakang ke Firestore & Supabase hanya untuk item baru yang lolos filter hapus
   if (itemsToPersist.length > 0) {
     (async () => {
       try {
         const batch = itemsToPersist.slice(0, 30);
+        if (isSupabaseConfigured()) {
+          upsertSubmissionsBatchToSupabase(batch).catch(() => {});
+        }
         for (const itm of batch) {
           try {
             const safeData = sanitizeForFirestore(itm);
@@ -1814,9 +2083,18 @@ export async function removeAllFilesFromSubmission(
 export async function deleteMultipleSubmissions(ids: string[]): Promise<boolean> {
   if (!ids || ids.length === 0) return true;
   const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
-  const upperIds = new Set(uniqueIds.map(id => id.toUpperCase()));
+  const upperIds = new Set(uniqueIds.map((id) => id.toUpperCase()));
 
-  markSubmissionIdsDeleted(uniqueIds);
+  // Kumpulkan sidik jari & path file Supabase Storage sebelum menghapus dari cache
+  const targets = cachedSubmissions.filter((item) => upperIds.has(item.id.toUpperCase()));
+  const fingerprints = targets
+    .map((t) => getSubmissionFingerprint(t))
+    .filter((fp): fp is string => Boolean(fp));
+  const storagePaths = targets.flatMap((t) =>
+    (t.files || []).map((f) => f.supabaseStoragePath).filter((p): p is string => Boolean(p))
+  );
+
+  markSubmissionsDeletedLocally(uniqueIds, fingerprints);
   cachedSubmissions = cachedSubmissions.filter((item) => !upperIds.has(item.id.toUpperCase()));
   saveSubmissions([...cachedSubmissions]);
   if (cachedRawDbSubmissions.length > 0) {
@@ -1824,9 +2102,19 @@ export async function deleteMultipleSubmissions(ids: string[]): Promise<boolean>
   }
   notifySubmissionsListeners();
 
-  // Hapus dari Supabase & Firestore secara paralel dan ter-chunk (aman untuk ratusan data)
+  if (!isSupabaseConfigured()) {
+    await Promise.race([
+      loadSupabaseConfigFromCloud(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000))
+    ]).catch(() => null);
+  }
+
+  // Hapus dari Supabase (DB + Storage), Firestore, dan simpan tombstone ke Cloud agar tidak hidup kembali dari Google Sheets / perangkat lain
   const supabasePromise = isSupabaseConfigured()
-    ? deleteSubmissionsBatchFromSupabase(uniqueIds).catch((err) => {
+    ? Promise.allSettled([
+        deleteSubmissionsBatchFromSupabase(uniqueIds),
+        storagePaths.length > 0 ? deleteFilesFromSupabaseStorage(storagePaths) : Promise.resolve()
+      ]).catch((err) => {
         console.warn('Supabase batch delete warning:', err);
         return false;
       })
@@ -1848,7 +2136,11 @@ export async function deleteMultipleSubmissions(ids: string[]): Promise<boolean>
     }
   })();
 
-  await Promise.allSettled([supabasePromise, firestorePromise]);
+  await Promise.allSettled([
+    supabasePromise,
+    firestorePromise,
+    persistDeletedRegistryToCloud(uniqueIds, fingerprints)
+  ]);
   return true;
 }
 

@@ -1,6 +1,6 @@
 import { SubmissionRecord, ApplicationStatus, UploadedFileInfo } from '../types';
 import { SERVICES_LIST } from '../data/services';
-import { generateSubmissionId, isPureUploadedFile } from './storage';
+import { generateStableSheetSubmissionId, isPureUploadedFile } from './storage';
 import { resolveAutoKuaName, cleanAndTidyNotes } from './notesHelper';
 
 /**
@@ -255,10 +255,17 @@ export function convertRowsToSubmissions(rows: string[][]): {
 
     const serviceInfo = matchService(rawService);
     const existingId = idxId >= 0 ? (row[idxId] || '').trim() : '';
-    const submissionId = existingId && existingId.length >= 6 ? existingId : generateSubmissionId();
-
     const rawTime = idxTimestamp >= 0 ? row[idxTimestamp] : '';
     const submittedAt = normalizeDate(rawTime);
+    const submissionId = existingId && existingId.length >= 6
+      ? existingId
+      : generateStableSheetSubmissionId([
+          rawTime || submittedAt.slice(0, 16),
+          rawName,
+          serviceInfo.title,
+          rawPhone,
+          idxFiles >= 0 ? (row[idxFiles] || '').trim() : ''
+        ]);
 
     // Parse file drive links: Scan seluruh kolom untuk mendeteksi berkas asli yang diunggah pemohon
     const files: UploadedFileInfo[] = [];

@@ -75,7 +75,7 @@ import {
   scanAndRecoverAllDriveFiles,
   extractAllDriveFilesFromSubmission,
   repairSubmissionFields,
-  generateSubmissionId,
+  generateStableSheetSubmissionId,
   importOrSyncSubmissions,
   fetchSubmissionsDirectFromCloud,
   getStoredDbTotalRows,
@@ -290,7 +290,7 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
             saveStoredDbTotalRows(directRes.rawTotalRows);
           }
           if (directRes.rawRecords) {
-            setRawDbSubmissions(directRes.rawRecords);
+            setRawDbSubmissions(getStoredRawDbSubmissions());
           }
         }
       } catch (directErr) {
@@ -309,7 +309,15 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
               const serviceObj = SERVICES_LIST.find(s => s.title.toLowerCase() === (item.serviceTitle || '').toLowerCase()) || SERVICES_LIST[0];
 
               return repairSubmissionFields({
-                id: item.id && item.id.length >= 6 ? item.id : generateSubmissionId(),
+                id: item.id && item.id.length >= 6
+                  ? item.id
+                  : generateStableSheetSubmissionId([
+                      item.submittedAt,
+                      item.applicantName,
+                      item.serviceTitle || serviceObj.title,
+                      item.phone,
+                      item.fileUrls
+                    ]),
                 verificationCode: `VRF-${Math.random().toString(36).substring(2, 8).toUpperCase()}`,
                 serviceId: serviceObj.id,
                 serviceTitle: item.serviceTitle || serviceObj.title,
@@ -659,6 +667,7 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
     if (window.confirm(`Hapus berkas permohonan ${id} atas nama "${name}"?`)) {
       try {
         await deleteSubmission(id);
+        setRawDbSubmissions(getStoredRawDbSubmissions());
         onRefreshSubmissions();
       } catch (err: any) {
         console.error('Gagal menghapus data:', err);
