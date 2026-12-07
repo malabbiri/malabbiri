@@ -764,12 +764,6 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
   const countPending = activePool.filter(s => s && (s.status === 'SUBMITTED' || s.status === 'VERIFYING')).length;
   const countApproved = activePool.filter(s => s && (s.status === 'APPROVED' || s.status === 'COMPLETED')).length;
   const countRevision = activePool.filter(s => s && s.status === 'REVISION_NEEDED').length;
-  const countFreshNew = activePool.filter(s => {
-    if (!s || (s.status !== 'SUBMITTED' && s.status !== 'VERIFYING')) return false;
-    const time = parseDateSafe(s.submittedAt).getTime();
-    if (time <= 0) return false;
-    return (Date.now() - time) / (1000 * 60 * 60) <= 24;
-  }).length;
 
   // Perhitungan Pagination Cepat & Ringan untuk semua perangkat
   const totalItems = sortedFilteredList.length;
@@ -1091,38 +1085,6 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
         <div className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-900 text-xs font-semibold flex items-center gap-2 shadow-xs animate-in fade-in">
           <CheckCircle2 className="w-5 h-5 text-emerald-600 flex-shrink-0" />
           <span>{syncStatusNotice}</span>
-        </div>
-      )}
-
-      {/* Sensitivitas Real-Time: Deteksi Permohonan Baru Masuk */}
-      {countFreshNew > 0 && (
-        <div className="bg-gradient-to-r from-emerald-800 via-teal-800 to-emerald-900 text-white rounded-xl p-3.5 sm:p-4 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-3 border border-emerald-600 animate-in slide-in-from-top duration-300">
-          <div className="flex items-center gap-3">
-            <span className="relative flex h-3.5 w-3.5 flex-shrink-0">
-              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-400 opacity-75"></span>
-              <span className="relative inline-flex rounded-full h-3.5 w-3.5 bg-amber-400"></span>
-            </span>
-            <div>
-              <div className="font-bold text-xs sm:text-sm flex items-center gap-2 flex-wrap">
-                <span>Sensitivitas Real-Time Terdeteksi</span>
-                <span className="bg-amber-400 text-slate-950 px-2.5 py-0.5 rounded-full text-[11px] font-black">
-                  {countFreshNew} Permohonan Baru Masuk
-                </span>
-              </div>
-              <p className="text-[11px] text-emerald-100 mt-0.5 font-normal">
-                Permohonan baru warga otomatis tampil di panel petugas dan tersimpan di database MALA'BIRI tanpa perlu refresh manual.
-              </p>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={() => {
-              setFilterStatus('SUBMITTED');
-            }}
-            className="px-3.5 py-1.5 rounded-lg bg-white text-emerald-950 font-bold text-xs hover:bg-emerald-50 transition-colors shadow-xs self-start sm:self-center cursor-pointer whitespace-nowrap active:scale-95"
-          >
-            Tampilkan Permohonan Baru ({countFreshNew})
-          </button>
         </div>
       )}
 
