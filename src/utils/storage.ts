@@ -920,6 +920,32 @@ function mergeFileLists(primaryFiles: UploadedFileInfo[] = [], secondaryFiles: U
   return filePool.filter(isPureUploadedFile);
 }
 
+function getStatusLifecycleRank(status?: ApplicationStatus): number {
+  switch (status) {
+    case 'COMPLETED': return 6;
+    case 'APPROVED': return 5;
+    case 'REJECTED': return 5;
+    case 'REVIEW': return 4;
+    case 'REVISION_NEEDED': return 3;
+    case 'VERIFYING': return 2;
+    case 'SUBMITTED':
+    default:
+      return 1;
+  }
+}
+
+function getLatestStatusTimestamp(sub: Partial<SubmissionRecord>): number {
+  if (Array.isArray(sub.statusHistory) && sub.statusHistory.length > 0) {
+    let maxTs = 0;
+    for (const h of sub.statusHistory) {
+      const t = h?.timestamp ? parseDateSafe(h.timestamp).getTime() : 0;
+      if (t > maxTs) maxTs = t;
+    }
+    if (maxTs > 0) return maxTs;
+  }
+  return sub.submittedAt ? parseDateSafe(sub.submittedAt).getTime() : 0;
+}
+
 function mergeSubmissionLists(baseList: SubmissionRecord[], incomingList: SubmissionRecord[]): SubmissionRecord[] {
   const mergedMap = new Map<string, SubmissionRecord>();
   const deletedIds = getDeletedSubmissionIds();
@@ -943,13 +969,40 @@ function mergeSubmissionLists(baseList: SubmissionRecord[], incomingList: Submis
 
     const existingHistoryLen = Array.isArray(existing.statusHistory) ? existing.statusHistory.length : 0;
     const incomingHistoryLen = Array.isArray(incoming.statusHistory) ? incoming.statusHistory.length : 0;
-    const preferIncomingStatus = incomingHistoryLen >= existingHistoryLen;
+    const existingLastTs = getLatestStatusTimestamp(existing);
+    const incomingLastTs = getLatestStatusTimestamp(incoming);
+    const existingRank = getStatusLifecycleRank(existing.status);
+    const incomingRank = getStatusLifecycleRank(incoming.status);
+
+    let preferIncomingStatus: boolean;
+    if (incoming.status === 'SUBMITTED' && existingRank > 1) {
+      // Status yang sudah diproses (Verifikasi/Disetujui/Terbit/Revisi/Ditolak) tidak pernah kembali menjadi Baru (SUBMITTED) saat sinkronisasi
+      preferIncomingStatus = false;
+    } else if (existing.status === 'SUBMITTED' && incomingRank > 1) {
+      preferIncomingStatus = true;
+    } else if (incomingHistoryLen !== existingHistoryLen) {
+      preferIncomingStatus = incomingHistoryLen > existingHistoryLen;
+    } else if (incomingLastTs !== existingLastTs) {
+      preferIncomingStatus = incomingLastTs > existingLastTs;
+    } else {
+      preferIncomingStatus = incomingRank >= existingRank;
+    }
+
+    const chosen = preferIncomingStatus ? incoming : existing;
+    const other = preferIncomingStatus ? existing : incoming;
 
     const mergedRecord: SubmissionRecord = repairSubmissionFields({
-      ...(preferIncomingStatus ? existing : incoming),
-      ...(preferIncomingStatus ? incoming : existing),
+      ...other,
+      ...chosen,
       files: mergeFileLists(incoming.files, existing.files),
-      statusHistory: incomingHistoryLen >= existingHistoryLen ? incoming.statusHistory : existing.statusHistory
+      status: chosen.status,
+      statusHistory:
+        (Array.isArray(chosen.statusHistory) ? chosen.statusHistory.length : 0) >=
+        (Array.isArray(other.statusHistory) ? other.statusHistory.length : 0)
+          ? chosen.statusHistory
+          : other.statusHistory,
+      epaiGrade: chosen.epaiGrade || other.epaiGrade,
+      officerNotes: chosen.officerNotes || other.officerNotes
     });
 
     mergedMap.set(key, mergedRecord);
@@ -1717,16 +1770,25 @@ export async function importOrSyncSubmissions(
       }
     }
 
-    // Jika nomor tiket sama tetapi nama pemohon berbeda nyata (bukan placeholder atau nama layanan),
-    // berikan sub-identitas unik agar kedua pemohon tetap ada di sistem dan tidak saling tertimpa
+    // Jika nomor tiket sama, hanya pisahkan sub-identitas -B apabila nama DAN nomor HP sama-sama valid & benar-benar berbeda orang
     if (existing && existing.applicantName && item.applicantName &&
         existing.applicantName.toLowerCase() !== item.applicantName.toLowerCase() &&
+        !existing.applicantName.toLowerCase().includes(item.applicantName.toLowerCase()) &&
+        !item.applicantName.toLowerCase().includes(existing.applicantName.toLowerCase()) &&
         existing.applicantName !== '-' && item.applicantName !== '-' &&
         !isLooksLikeServiceName(item.applicantName, item.serviceTitle)) {
-      key = `${key}-B`;
-      item.id = key;
-      if (isSubmissionDeleted(item, deletedIds, deletedFps)) continue;
-      existing = currentMap.get(key);
+      const existingPhoneDigits = (existing.phone || '').replace(/\D/g, '');
+      const itemPhoneDigits = (item.phone || '').replace(/\D/g, '');
+      const bothHaveDistinctPhones =
+        existingPhoneDigits.length >= 8 &&
+        itemPhoneDigits.length >= 8 &&
+        existingPhoneDigits.slice(-8) !== itemPhoneDigits.slice(-8);
+      if (bothHaveDistinctPhones) {
+        key = `${key}-B`;
+        item.id = key;
+        if (isSubmissionDeleted(item, deletedIds, deletedFps)) continue;
+        existing = currentMap.get(key);
+      }
     }
 
     if (existing) {
@@ -1832,9 +1894,12 @@ export async function updateSubmissionApplicant(
 
   try {
     const safeData = sanitizeForFirestore(updated);
-    await setDoc(doc(db, 'submissions', id), safeData, { merge: true });
+    await Promise.allSettled([
+      isSupabaseConfigured() ? upsertSubmissionToSupabase(updated) : Promise.resolve(false),
+      setDoc(doc(db, 'submissions', id), safeData, { merge: true })
+    ]);
   } catch (err) {
-    console.error('Failed to update submission applicant in Firestore:', err);
+    console.error('Failed to update submission applicant in Cloud:', err);
   }
 
   return updated;

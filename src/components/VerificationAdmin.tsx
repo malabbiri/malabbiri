@@ -48,7 +48,6 @@ import {
   HelpCircle,
   HardDrive,
   EyeOff,
-  Flame,
   ShieldAlert,
   Bell,
   Copy,
@@ -144,9 +143,6 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
   // Mode Privasi Data Sensitif: Sensor nomor HP pemohon di layar saat diakses di HP/tempat umum
   const [isPrivacyMasked, setIsPrivacyMasked] = useState<boolean>(false);
 
-  // Filter Sensitivitas SLA / Tingkat Urgensi Pelayanan
-  const [slaFilter, setSlaFilter] = useState<'ALL' | 'URGENT' | 'FRESH'>('ALL');
-
   // State untuk feedback salin ID Tiket di kartu
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -164,50 +160,6 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
     }
   };
 
-  // Helper untuk menghitung SLA dan status urgensi berkas masuk secara sensitif
-  const getSlaUrgencyInfo = (submittedAt?: string, status?: ApplicationStatus) => {
-    if (!submittedAt) return null;
-    if (status === 'APPROVED' || status === 'COMPLETED' || status === 'REJECTED') {
-      return null;
-    }
-    const time = parseDateSafe(submittedAt).getTime();
-    if (time <= 0) return null;
-    const diffHours = Math.floor((Date.now() - time) / (1000 * 60 * 60));
-    if (diffHours < 12) {
-      return {
-        level: 'FRESH',
-        label: 'Baru Masuk',
-        hours: diffHours,
-        badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-300',
-        dotClass: 'bg-emerald-600 animate-pulse'
-      };
-    } else if (diffHours < 24) {
-      return {
-        level: 'NORMAL',
-        label: `SLA ${diffHours}j`,
-        hours: diffHours,
-        badgeClass: 'bg-blue-50 text-blue-800 border-blue-200',
-        dotClass: 'bg-blue-500'
-      };
-    } else if (diffHours < 48) {
-      return {
-        level: 'WARNING',
-        label: 'Perhatian (>24j)',
-        hours: diffHours,
-        badgeClass: 'bg-amber-50 text-amber-900 border-amber-300 font-bold',
-        dotClass: 'bg-amber-500 animate-ping'
-      };
-    } else {
-      return {
-        level: 'CRITICAL',
-        label: `Mendesak (${Math.max(1, Math.floor(diffHours / 24))}h lalu)`,
-        hours: diffHours,
-        badgeClass: 'bg-rose-50 text-rose-900 border-rose-300 font-extrabold shadow-2xs animate-pulse',
-        dotClass: 'bg-rose-600 animate-ping'
-      };
-    }
-  };
-
   const maskSensitivePhone = (phone?: string) => {
     if (!phone || phone === '-') return '-';
     if (!isPrivacyMasked) return phone;
@@ -219,7 +171,7 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
 
   React.useEffect(() => {
     setCurrentPage(1);
-  }, [searchQuery, filterStatus, filterService, filterDistrict, activeViewTab, filterHistoryMonth, filterHistoryYear, sortOrder, slaFilter]);
+  }, [searchQuery, filterStatus, filterService, filterDistrict, activeViewTab, filterHistoryMonth, filterHistoryYear, sortOrder]);
 
   // Status sinkronisasi otomatis Google Drive & Google Sheets
   const [isAutoSyncing, setIsAutoSyncing] = useState(false);
@@ -795,17 +747,7 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
       }
     }
 
-    let matchesSla = true;
-    if (slaFilter !== 'ALL') {
-      const sla = getSlaUrgencyInfo(sub.submittedAt, sub.status);
-      if (slaFilter === 'URGENT') {
-        matchesSla = !!sla && (sla.level === 'CRITICAL' || sla.level === 'WARNING');
-      } else if (slaFilter === 'FRESH') {
-        matchesSla = !!sla && sla.level === 'FRESH';
-      }
-    }
-
-    return matchesSearch && matchesStatus && matchesService && matchesDistrict && matchesHistoryTime && matchesSla;
+    return matchesSearch && matchesStatus && matchesService && matchesDistrict && matchesHistoryTime;
   });
 
   // Urutkan data secara otomatis: Default adalah 'NEWEST' (Terbaru selalu di baris paling atas)
@@ -822,12 +764,6 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
   const countPending = activePool.filter(s => s && (s.status === 'SUBMITTED' || s.status === 'VERIFYING')).length;
   const countApproved = activePool.filter(s => s && (s.status === 'APPROVED' || s.status === 'COMPLETED')).length;
   const countRevision = activePool.filter(s => s && s.status === 'REVISION_NEEDED').length;
-  const countUrgent = activePool.filter(s => {
-    if (!s || s.status === 'APPROVED' || s.status === 'COMPLETED' || s.status === 'REJECTED') return false;
-    const time = parseDateSafe(s.submittedAt).getTime();
-    if (time <= 0) return false;
-    return (Date.now() - time) / (1000 * 60 * 60) >= 24;
-  }).length;
   const countFreshNew = activePool.filter(s => {
     if (!s || (s.status !== 'SUBMITTED' && s.status !== 'VERIFYING')) return false;
     const time = parseDateSafe(s.submittedAt).getTime();
@@ -1182,7 +1118,6 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
             type="button"
             onClick={() => {
               setFilterStatus('SUBMITTED');
-              setSlaFilter('FRESH');
             }}
             className="px-3.5 py-1.5 rounded-lg bg-white text-emerald-950 font-bold text-xs hover:bg-emerald-50 transition-colors shadow-xs self-start sm:self-center cursor-pointer whitespace-nowrap active:scale-95"
           >
@@ -1268,38 +1203,14 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
         </button>
       </div>
 
-      {/* Summary KPI Cards - Sensitif terhadap beban kerja & SLA */}
-      <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+      {/* Summary KPI Cards */}
+      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
         <div className="bg-white p-3.5 rounded-xl border border-slate-200 shadow-xs">
           <span className="text-[11px] text-slate-500 font-medium block mb-1">
             {activeViewTab === 'RAW_DATABASE' ? 'Seluruh Arsip' : (activeViewTab === 'ALL' ? 'Total Layanan' : (activeViewTab === 'CURRENT_MONTH' ? 'Bulan Berjalan' : 'Riwayat Layanan'))}
           </span>
           <span className="text-xl sm:text-2xl font-bold text-slate-900">{activePool.length}</span>
           <span className="text-[10px] text-slate-500 block mt-0.5 font-medium">Basis Data MALA'BIRI</span>
-        </div>
-
-        {/* Card Sensitivitas SLA Prioritas */}
-        <div 
-          onClick={() => {
-            setFilterStatus('ALL');
-            setSlaFilter(prev => prev === 'URGENT' ? 'ALL' : 'URGENT');
-          }}
-          className={`p-3.5 rounded-xl border transition-all cursor-pointer shadow-xs ${
-            slaFilter === 'URGENT'
-              ? 'bg-rose-100/90 border-rose-400 ring-2 ring-rose-500'
-              : 'bg-rose-50/70 border-rose-200 hover:bg-rose-100/60'
-          }`}
-          title="Klik untuk menyaring permohonan yang mendesak / lebih dari 24 jam belum selesai"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] text-rose-800 font-bold block mb-1 flex items-center gap-1">
-              <Flame className="w-3.5 h-3.5 text-rose-600" />
-              <span>Prioritas &gt;24j</span>
-            </span>
-            {countUrgent > 0 && <span className="w-2 h-2 rounded-full bg-rose-600 animate-ping" />}
-          </div>
-          <span className="text-xl sm:text-2xl font-bold text-rose-700">{countUrgent}</span>
-          <span className="text-[10px] text-rose-700 block mt-0.5 font-medium">Perlu Respon Segera</span>
         </div>
 
         <div className="bg-amber-50/70 p-3.5 rounded-xl border border-amber-200 shadow-xs">
@@ -1429,47 +1340,8 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
           )}
         </div>
 
-        {/* Quick Filter Badges & Sensitivity Control */}
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100 text-xs">
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <span className="text-[11px] text-slate-500 font-medium">Sensitivitas SLA:</span>
-            <button
-              type="button"
-              onClick={() => setSlaFilter('ALL')}
-              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold transition-all cursor-pointer ${
-                slaFilter === 'ALL'
-                  ? 'bg-slate-800 text-white shadow-2xs'
-                  : 'bg-slate-100 hover:bg-slate-200 text-slate-700'
-              }`}
-            >
-              Semua
-            </button>
-            <button
-              type="button"
-              onClick={() => setSlaFilter('FRESH')}
-              className={`px-2.5 py-1 rounded-md text-[11px] font-semibold flex items-center gap-1 transition-all cursor-pointer ${
-                slaFilter === 'FRESH'
-                  ? 'bg-emerald-700 text-white shadow-2xs'
-                  : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200'
-              }`}
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 animate-pulse" />
-              <span>Baru Masuk (&lt;12j)</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setSlaFilter('URGENT')}
-              className={`px-2.5 py-1 rounded-md text-[11px] font-bold flex items-center gap-1 transition-all cursor-pointer ${
-                slaFilter === 'URGENT'
-                  ? 'bg-rose-700 text-white shadow-2xs'
-                  : 'bg-rose-50 hover:bg-rose-100 text-rose-800 border border-rose-200'
-              }`}
-            >
-              <span className="w-1.5 h-1.5 rounded-full bg-rose-600 animate-ping" />
-              <span>Prioritas &gt;24j ({countUrgent})</span>
-            </button>
-          </div>
-
+        {/* Quick Action Controls */}
+        <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-100 text-xs">
           <div className="flex items-center gap-2 flex-wrap">
             {(pastMonthsCount > 0 || activeViewTab === 'HISTORY') && (
               <button
@@ -1533,7 +1405,6 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
               {paginatedList.map((sub) => {
                 const effectiveFiles = (Array.isArray(sub.files) ? sub.files : []).filter(isPureUploadedFile);
                 const filesCount = effectiveFiles.length;
-                const slaInfo = getSlaUrgencyInfo(sub.submittedAt, sub.status);
 
                 return (
                 <tr key={sub.id || Math.random().toString()} className="hover:bg-slate-50 transition-colors">
@@ -1542,14 +1413,6 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
                   </td>
                   <td className="px-4 py-3.5 whitespace-nowrap text-slate-500 text-[11px] font-medium">
                     <div>{sub.submittedAt ? formatIndoDate(sub.submittedAt) : '-'}</div>
-                    {slaInfo && (
-                      <div className="mt-1">
-                        <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold border ${slaInfo.badgeClass}`}>
-                          <span className={`w-1.5 h-1.5 rounded-full ${slaInfo.dotClass}`} />
-                          <span>{slaInfo.label}</span>
-                        </span>
-                      </div>
-                    )}
                   </td>
                   <td className="px-4 py-3.5 font-semibold text-slate-900 max-w-[200px] truncate" title={sub.serviceTitle}>
                     {sub.serviceTitle || 'Layanan'}
@@ -1778,7 +1641,6 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
           {paginatedList.map((sub) => {
             const effectiveFiles = (Array.isArray(sub.files) ? sub.files : []).filter(isPureUploadedFile);
             const filesCount = effectiveFiles.length;
-            const slaInfo = getSlaUrgencyInfo(sub.submittedAt, sub.status);
             const autoKua = resolveAutoKuaName(sub.district, sub.institutionName);
 
             // Bersihkan nama pemohon dari salah masuknya judul formulir
@@ -1846,13 +1708,6 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
                         )}
                       </button>
                     </div>
-
-                    {slaInfo && (
-                      <span className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[10px] font-bold border ${slaInfo.badgeClass}`}>
-                        <span className={`w-1.5 h-1.5 rounded-full ${slaInfo.dotClass}`} />
-                        <span>{slaInfo.label}</span>
-                      </span>
-                    )}
                   </div>
 
                   {/* Status Pill */}
