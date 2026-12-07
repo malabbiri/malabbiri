@@ -12,7 +12,7 @@ import {
   writeBatch
 } from 'firebase/firestore';
 import { db, OperationType, handleFirestoreError } from '../lib/firebase';
-import { SubmissionRecord, SurveyRecord, ApplicationStatus, UploadedFileInfo } from '../types';
+import { SubmissionRecord, SurveyRecord, ApplicationStatus, UploadedFileInfo, StatusHistoryItem } from '../types';
 import { INITIAL_SUBMISSIONS, INITIAL_SURVEYS } from '../data/initialData';
 import { generateFileKey, storeFileInDb } from './indexedDbStorage';
 import { resolveAutoKuaName, cleanAndTidyNotes } from './notesHelper';
@@ -39,7 +39,9 @@ const SURVEYS_KEY = 'malabbiri_surveys_v3';
 const DELETED_IDS_KEY = 'malabbiri_deleted_ids_v1';
 const DELETED_FINGERPRINTS_KEY = 'malabbiri_deleted_fingerprints_v1';
 const PENDING_LOCAL_SYNC_KEY = 'malabbiri_pending_sync_ids_v1';
+const STATUS_LOCKS_KEY = 'malabbiri_status_locks_v1';
 const DELETED_REGISTRY_DOC_ID = 'deleted_registry';
+const STATUS_LOCKS_DOC_ID = 'status_locks';
 
 function stableHashHex(input: string): string {
   let h1 = 0x811c9dc5;
@@ -288,6 +290,321 @@ async function persistDeletedRegistryToCloud(newIds: string[], newFingerprints: 
     ]);
   } catch (err) {
     console.warn('Could not sync deleted registry to cloud:', err);
+  }
+}
+
+export interface StatusLockEntry {
+  status: ApplicationStatus;
+  updatedAt: string;
+  historyLen: number;
+  officerName?: string;
+  epaiGrade?: string;
+}
+
+const VALID_LOCK_STATUSES = new Set<ApplicationStatus>([
+  'VERIFYING',
+  'REVIEW',
+  'APPROVED',
+  'COMPLETED',
+  'REVISION_NEEDED',
+  'REJECTED'
+]);
+
+function readLocalStatusLocks(): Record<string, StatusLockEntry> {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const raw = localStorage.getItem(STATUS_LOCKS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, StatusLockEntry>;
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return {};
+}
+
+function writeLocalStatusLocks(locks: Record<string, StatusLockEntry>): void {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      const entries = Object.entries(locks).filter(
+        ([k, v]) => Boolean(k) && v && VALID_LOCK_STATUSES.has(v.status)
+      );
+      if (entries.length > 4000) {
+        entries.sort((a, b) => Date.parse(b[1].updatedAt || '0') - Date.parse(a[1].updatedAt || '0'));
+        entries.length = 4000;
+      }
+      const bounded = Object.fromEntries(entries);
+      localStorage.setItem(STATUS_LOCKS_KEY, JSON.stringify(bounded));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function pickPreferredStatusLock(
+  a?: StatusLockEntry,
+  b?: StatusLockEntry
+): StatusLockEntry | undefined {
+  if (!a || !VALID_LOCK_STATUSES.has(a.status)) return b && VALID_LOCK_STATUSES.has(b.status) ? b : undefined;
+  if (!b || !VALID_LOCK_STATUSES.has(b.status)) return a;
+
+  const lenA = Number(a.historyLen) || 0;
+  const lenB = Number(b.historyLen) || 0;
+  if (lenA !== lenB) {
+    return lenB > lenA ? b : a;
+  }
+
+  const tsA = Date.parse(a.updatedAt || '') || 0;
+  const tsB = Date.parse(b.updatedAt || '') || 0;
+  if (tsA !== tsB) {
+    return tsB > tsA ? b : a;
+  }
+
+  return getStatusLifecycleRank(b.status) >= getStatusLifecycleRank(a.status) ? b : a;
+}
+
+function recordStatusLocksLocally(
+  submissions: SubmissionRecord[]
+): Record<string, StatusLockEntry> {
+  if (!submissions || submissions.length === 0) return {};
+  const locks = readLocalStatusLocks();
+  const changedEntries: Record<string, StatusLockEntry> = {};
+
+  for (const sub of submissions) {
+    if (!sub?.id) continue;
+    const key = sub.id.toUpperCase();
+    const resolved = enforceSubmissionStatusIntegrity(sub, locks);
+    if (!VALID_LOCK_STATUSES.has(resolved.status)) continue;
+
+    const candidate: StatusLockEntry = {
+      status: resolved.status,
+      updatedAt: new Date(getLatestStatusTimestamp(resolved) || Date.now()).toISOString(),
+      historyLen: Array.isArray(resolved.statusHistory) ? resolved.statusHistory.length : 1,
+      officerName:
+        resolved.statusHistory?.[resolved.statusHistory.length - 1]?.officerName || undefined,
+      ...(resolved.epaiGrade ? { epaiGrade: resolved.epaiGrade } : {})
+    };
+
+    const existing = locks[key];
+    const preferred = pickPreferredStatusLock(existing, candidate);
+    if (
+      preferred &&
+      (!existing ||
+        preferred.status !== existing.status ||
+        preferred.historyLen !== existing.historyLen ||
+        preferred.updatedAt !== existing.updatedAt ||
+        preferred.epaiGrade !== existing.epaiGrade)
+    ) {
+      locks[key] = preferred;
+      changedEntries[key] = preferred;
+    }
+  }
+
+  if (Object.keys(changedEntries).length > 0) {
+    writeLocalStatusLocks(locks);
+  }
+  return changedEntries;
+}
+
+function enforceSubmissionStatusIntegrity(
+  sub: SubmissionRecord,
+  locks?: Record<string, StatusLockEntry>
+): SubmissionRecord {
+  const history: StatusHistoryItem[] = Array.isArray(sub.statusHistory)
+    ? [...sub.statusHistory]
+    : [];
+
+  let status: ApplicationStatus = sub.status || 'SUBMITTED';
+  let epaiGrade = sub.epaiGrade;
+  let changed = false;
+
+  // 1. Jika status tercatat SUBMITTED namun riwayat status sudah memiliki status terproses, pulihkan status terakhir yang terproses
+  if (status === 'SUBMITTED' && history.length > 0) {
+    let bestHistEntry: StatusHistoryItem | null = null;
+    let bestHistTs = -1;
+    for (const item of history) {
+      if (item && VALID_LOCK_STATUSES.has(item.status)) {
+        const ts = item.timestamp ? parseDateSafe(item.timestamp).getTime() : 0;
+        if (ts >= bestHistTs) {
+          bestHistTs = ts;
+          bestHistEntry = item;
+        }
+      }
+    }
+    if (bestHistEntry) {
+      status = bestHistEntry.status;
+      changed = true;
+    }
+  }
+
+  // 2. Periksa Status Lock Registry (lokal & cloud) agar status yang sudah ditetapkan tidak pernah mundur menjadi SUBMITTED
+  const lockMap = locks || readLocalStatusLocks();
+  const lock = sub.id ? lockMap[sub.id.toUpperCase()] : undefined;
+  if (lock && VALID_LOCK_STATUSES.has(lock.status)) {
+    const subHistLen = history.length;
+    const subLastTs = getLatestStatusTimestamp({ ...sub, statusHistory: history });
+    const lockTs = Date.parse(lock.updatedAt || '') || 0;
+
+    const shouldApplyLock =
+      status === 'SUBMITTED' ||
+      (status !== lock.status &&
+        (lock.historyLen > subHistLen ||
+          (lock.historyLen === subHistLen && lockTs > subLastTs)));
+
+    if (shouldApplyLock) {
+      status = lock.status;
+      changed = true;
+      const alreadyHasLockStatus = history.some((h) => h?.status === lock.status);
+      if (!alreadyHasLockStatus) {
+        history.push({
+          status: lock.status,
+          timestamp: lock.updatedAt || new Date().toISOString(),
+          note: `Status ditetapkan (${lock.status})`,
+          officerName: lock.officerName || 'Petugas Bimas Islam'
+        });
+      }
+    }
+    if (!epaiGrade && lock.epaiGrade) {
+      epaiGrade = lock.epaiGrade;
+      changed = true;
+    }
+  }
+
+  if (!changed) return sub;
+  return {
+    ...sub,
+    status,
+    statusHistory: history,
+    ...(epaiGrade ? { epaiGrade } : {})
+  };
+}
+
+export function applyStatusLocksToList(
+  list: SubmissionRecord[],
+  locksOverride?: Record<string, StatusLockEntry>
+): SubmissionRecord[] {
+  const locks = locksOverride || readLocalStatusLocks();
+  return list.map((s) => enforceSubmissionStatusIntegrity(s, locks));
+}
+
+let cloudStatusLocksLoaded = false;
+let cloudStatusLocksPromise: Promise<Record<string, StatusLockEntry>> | null = null;
+
+export async function loadStatusLocksFromCloud(
+  forceRefresh: boolean = false
+): Promise<Record<string, StatusLockEntry>> {
+  if (cloudStatusLocksLoaded && !forceRefresh) return readLocalStatusLocks();
+  if (cloudStatusLocksPromise && !forceRefresh) return cloudStatusLocksPromise;
+
+  cloudStatusLocksPromise = (async () => {
+    const merged = readLocalStatusLocks();
+    try {
+      const snap = await Promise.race([
+        getDoc(doc(db, 'app_settings', STATUS_LOCKS_DOC_ID)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
+      ]);
+      if (snap && snap.exists()) {
+        const data = snap.data() as { locks?: Record<string, StatusLockEntry> };
+        const remoteLocks = data?.locks;
+        if (remoteLocks && typeof remoteLocks === 'object') {
+          let updated = false;
+          for (const [rawKey, entry] of Object.entries(remoteLocks)) {
+            if (!rawKey || !entry || !VALID_LOCK_STATUSES.has(entry.status)) continue;
+            const key = rawKey.toUpperCase();
+            const preferred = pickPreferredStatusLock(merged[key], entry);
+            if (preferred) {
+              merged[key] = preferred;
+              updated = true;
+            }
+          }
+          if (updated) {
+            writeLocalStatusLocks(merged);
+            const updatedCache = applyStatusLocksToList(cachedSubmissions, merged);
+            const hasDiff = updatedCache.some((s, idx) => s !== cachedSubmissions[idx]);
+            if (hasDiff) {
+              cachedSubmissions = updatedCache;
+              try {
+                localStorage.setItem(SUBMISSIONS_KEY, JSON.stringify(updatedCache));
+              } catch {
+                // ignore
+              }
+              notifySubmissionsListeners();
+            }
+          }
+        }
+      }
+      cloudStatusLocksLoaded = true;
+    } catch {
+      // Non-blocking fallback to local status locks
+    } finally {
+      cloudStatusLocksPromise = null;
+    }
+    return merged;
+  })();
+
+  return cloudStatusLocksPromise;
+}
+
+async function persistStatusLocksToCloud(
+  newEntries: Record<string, StatusLockEntry>
+): Promise<void> {
+  if (!newEntries || Object.keys(newEntries).length === 0) return;
+  try {
+    const merged = readLocalStatusLocks();
+    try {
+      const snap = await Promise.race([
+        getDoc(doc(db, 'app_settings', STATUS_LOCKS_DOC_ID)),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
+      ]);
+      if (snap && snap.exists()) {
+        const data = snap.data() as { locks?: Record<string, StatusLockEntry> };
+        if (data?.locks && typeof data.locks === 'object') {
+          for (const [rawKey, entry] of Object.entries(data.locks)) {
+            if (!rawKey || !entry || !VALID_LOCK_STATUSES.has(entry.status)) continue;
+            const key = rawKey.toUpperCase();
+            const preferred = pickPreferredStatusLock(merged[key], entry);
+            if (preferred) merged[key] = preferred;
+          }
+        }
+      }
+    } catch {
+      // ignore read error and use local merged
+    }
+
+    for (const [rawKey, entry] of Object.entries(newEntries)) {
+      if (!rawKey || !entry || !VALID_LOCK_STATUSES.has(entry.status)) continue;
+      const key = rawKey.toUpperCase();
+      const preferred = pickPreferredStatusLock(merged[key], entry);
+      if (preferred) merged[key] = preferred;
+    }
+
+    const entriesList = Object.entries(merged).filter(
+      ([k, v]) => Boolean(k) && v && VALID_LOCK_STATUSES.has(v.status)
+    );
+    if (entriesList.length > 4000) {
+      entriesList.sort((a, b) => Date.parse(b[1].updatedAt || '0') - Date.parse(a[1].updatedAt || '0'));
+      entriesList.length = 4000;
+    }
+    const finalLocks = Object.fromEntries(entriesList);
+    writeLocalStatusLocks(finalLocks);
+
+    await Promise.race([
+      setDoc(
+        doc(db, 'app_settings', STATUS_LOCKS_DOC_ID),
+        sanitizeForFirestore({
+          locks: finalLocks,
+          updatedAt: new Date().toISOString()
+        }),
+        { merge: true }
+      ),
+      new Promise<void>((resolve) => setTimeout(resolve, 4000))
+    ]);
+  } catch (err) {
+    console.warn('Could not sync status locks to cloud:', err);
   }
 }
 
@@ -744,7 +1061,9 @@ try {
     if (rawSubs) {
       const parsed: SubmissionRecord[] = JSON.parse(rawSubs);
       if (parsed && parsed.length > 0) {
-        cachedSubmissions = filterDeletedSubmissions(parsed.map(repairSubmissionFields));
+        cachedSubmissions = applyStatusLocksToList(
+          filterDeletedSubmissions(parsed.map(repairSubmissionFields))
+        );
       } else {
         cachedSubmissions = INITIAL_SUBMISSIONS.map(repairSubmissionFields);
         try {
@@ -768,7 +1087,9 @@ try {
 
     const rawDb = localStorage.getItem(RAW_DB_SUBMISSIONS_KEY);
     if (rawDb) {
-      cachedRawDbSubmissions = filterDeletedSubmissions(JSON.parse(rawDb));
+      cachedRawDbSubmissions = applyStatusLocksToList(
+        filterDeletedSubmissions(JSON.parse(rawDb))
+      );
     }
   }
 } catch (err) {
@@ -946,19 +1267,100 @@ function getLatestStatusTimestamp(sub: Partial<SubmissionRecord>): number {
   return sub.submittedAt ? parseDateSafe(sub.submittedAt).getTime() : 0;
 }
 
+function resolveMergedSubmission(
+  rawExisting: SubmissionRecord,
+  rawIncoming: SubmissionRecord,
+  locks?: Record<string, StatusLockEntry>
+): SubmissionRecord {
+  const lockMap = locks || readLocalStatusLocks();
+  const existing = enforceSubmissionStatusIntegrity(repairSubmissionFields(rawExisting), lockMap);
+  const incoming = enforceSubmissionStatusIntegrity(repairSubmissionFields(rawIncoming), lockMap);
+
+  const existingHistoryLen = Array.isArray(existing.statusHistory) ? existing.statusHistory.length : 0;
+  const incomingHistoryLen = Array.isArray(incoming.statusHistory) ? incoming.statusHistory.length : 0;
+  const existingLastTs = getLatestStatusTimestamp(existing);
+  const incomingLastTs = getLatestStatusTimestamp(incoming);
+  const existingRank = getStatusLifecycleRank(existing.status);
+  const incomingRank = getStatusLifecycleRank(incoming.status);
+
+  let preferIncomingStatus: boolean;
+  if (incoming.status === 'SUBMITTED' && existingRank > 1) {
+    // Status yang sudah diproses (Verifikasi/Disetujui/Terbit/Revisi/Ditolak) TIDAK PERNAH kembali menjadi Baru (SUBMITTED)
+    preferIncomingStatus = false;
+  } else if (existing.status === 'SUBMITTED' && incomingRank > 1) {
+    preferIncomingStatus = true;
+  } else if (incomingHistoryLen !== existingHistoryLen) {
+    preferIncomingStatus = incomingHistoryLen > existingHistoryLen;
+  } else if (incomingLastTs !== existingLastTs) {
+    preferIncomingStatus = incomingLastTs > existingLastTs;
+  } else {
+    preferIncomingStatus = incomingRank >= existingRank;
+  }
+
+  const chosen = preferIncomingStatus ? incoming : existing;
+  const other = preferIncomingStatus ? existing : incoming;
+
+  const isNameValid = (n?: string, svc?: string) =>
+    Boolean(n && n !== '-' && n !== 'Pemohon Layanan' && !isLooksLikeServiceName(n, svc));
+  const isPhoneValid = (p?: string) =>
+    Boolean(p && p !== '-' && p !== '081234567890' && !isTimestampOrDateString(p) && /\d{6,}/.test(p.replace(/\D/g, '')));
+
+  const resolvedName = isNameValid(chosen.applicantName, chosen.serviceTitle)
+    ? chosen.applicantName
+    : (isNameValid(other.applicantName, other.serviceTitle) ? other.applicantName : chosen.applicantName);
+  const resolvedPhone = isPhoneValid(chosen.phone)
+    ? chosen.phone
+    : (isPhoneValid(other.phone) ? other.phone : chosen.phone);
+
+  const mergedRecord = repairSubmissionFields({
+    ...other,
+    ...chosen,
+    id: existing.id || chosen.id,
+    verificationCode: existing.verificationCode || incoming.verificationCode,
+    applicantName: resolvedName || existing.applicantName,
+    phone: resolvedPhone || existing.phone,
+    district: chosen.district || other.district,
+    institutionName: chosen.institutionName || other.institutionName,
+    address: (chosen.address && chosen.address !== 'Kabupaten Gowa') ? chosen.address : (other.address || chosen.address),
+    formData:
+      chosen.formData && Object.keys(chosen.formData).length > 0
+        ? { ...(other.formData || {}), ...chosen.formData }
+        : (other.formData || {}),
+    checklistConfirmed:
+      Array.isArray(chosen.checklistConfirmed) && chosen.checklistConfirmed.length > 0
+        ? chosen.checklistConfirmed
+        : other.checklistConfirmed,
+    files: mergeFileLists(incoming.files, existing.files),
+    status: chosen.status,
+    statusHistory:
+      (Array.isArray(chosen.statusHistory) ? chosen.statusHistory.length : 0) >=
+      (Array.isArray(other.statusHistory) ? other.statusHistory.length : 0)
+        ? chosen.statusHistory
+        : other.statusHistory,
+    epaiGrade: chosen.epaiGrade || other.epaiGrade,
+    officerNotes: chosen.officerNotes || other.officerNotes
+  });
+
+  return enforceSubmissionStatusIntegrity(mergedRecord, lockMap);
+}
+
 function mergeSubmissionLists(baseList: SubmissionRecord[], incomingList: SubmissionRecord[]): SubmissionRecord[] {
   const mergedMap = new Map<string, SubmissionRecord>();
   const deletedIds = getDeletedSubmissionIds();
   const deletedFps = getDeletedFingerprints();
+  const locks = readLocalStatusLocks();
 
   baseList.forEach((item) => {
     if (!item?.id || isSubmissionDeleted(item, deletedIds, deletedFps)) return;
-    mergedMap.set(item.id.toUpperCase(), repairSubmissionFields(item));
+    mergedMap.set(
+      item.id.toUpperCase(),
+      enforceSubmissionStatusIntegrity(repairSubmissionFields(item), locks)
+    );
   });
 
   incomingList.forEach((rawIncoming) => {
     if (!rawIncoming?.id || isSubmissionDeleted(rawIncoming, deletedIds, deletedFps)) return;
-    const incoming = repairSubmissionFields(rawIncoming);
+    const incoming = enforceSubmissionStatusIntegrity(repairSubmissionFields(rawIncoming), locks);
     const key = incoming.id.toUpperCase();
     const existing = mergedMap.get(key);
 
@@ -967,45 +1369,7 @@ function mergeSubmissionLists(baseList: SubmissionRecord[], incomingList: Submis
       return;
     }
 
-    const existingHistoryLen = Array.isArray(existing.statusHistory) ? existing.statusHistory.length : 0;
-    const incomingHistoryLen = Array.isArray(incoming.statusHistory) ? incoming.statusHistory.length : 0;
-    const existingLastTs = getLatestStatusTimestamp(existing);
-    const incomingLastTs = getLatestStatusTimestamp(incoming);
-    const existingRank = getStatusLifecycleRank(existing.status);
-    const incomingRank = getStatusLifecycleRank(incoming.status);
-
-    let preferIncomingStatus: boolean;
-    if (incoming.status === 'SUBMITTED' && existingRank > 1) {
-      // Status yang sudah diproses (Verifikasi/Disetujui/Terbit/Revisi/Ditolak) tidak pernah kembali menjadi Baru (SUBMITTED) saat sinkronisasi
-      preferIncomingStatus = false;
-    } else if (existing.status === 'SUBMITTED' && incomingRank > 1) {
-      preferIncomingStatus = true;
-    } else if (incomingHistoryLen !== existingHistoryLen) {
-      preferIncomingStatus = incomingHistoryLen > existingHistoryLen;
-    } else if (incomingLastTs !== existingLastTs) {
-      preferIncomingStatus = incomingLastTs > existingLastTs;
-    } else {
-      preferIncomingStatus = incomingRank >= existingRank;
-    }
-
-    const chosen = preferIncomingStatus ? incoming : existing;
-    const other = preferIncomingStatus ? existing : incoming;
-
-    const mergedRecord: SubmissionRecord = repairSubmissionFields({
-      ...other,
-      ...chosen,
-      files: mergeFileLists(incoming.files, existing.files),
-      status: chosen.status,
-      statusHistory:
-        (Array.isArray(chosen.statusHistory) ? chosen.statusHistory.length : 0) >=
-        (Array.isArray(other.statusHistory) ? other.statusHistory.length : 0)
-          ? chosen.statusHistory
-          : other.statusHistory,
-      epaiGrade: chosen.epaiGrade || other.epaiGrade,
-      officerNotes: chosen.officerNotes || other.officerNotes
-    });
-
-    mergedMap.set(key, mergedRecord);
+    mergedMap.set(key, resolveMergedSubmission(existing, incoming, locks));
   });
 
   const combined = Array.from(mergedMap.values());
@@ -1014,7 +1378,9 @@ function mergeSubmissionLists(baseList: SubmissionRecord[], incomingList: Submis
 }
 
 function persistLightLocalCache(combinedList: SubmissionRecord[]) {
-  const cleanCombined = filterDeletedSubmissions(combinedList);
+  const locks = readLocalStatusLocks();
+  const cleanCombined = applyStatusLocksToList(filterDeletedSubmissions(combinedList), locks);
+  recordStatusLocksLocally(cleanCombined);
   cachedSubmissions = cleanCombined;
   try {
     const lightCombined = cleanCombined.map((sub) => ({
@@ -1043,12 +1409,33 @@ function bindSupabaseRealtimeChannel() {
     () => {
       fetchSubmissionsFromSupabase().then((supaList) => {
         const filteredSupa = filterDeletedSubmissions(supaList);
-        const pendingIds = getPendingLocalSyncIds();
-        const retainedLocal = cachedSubmissions.filter(
-          (s) => s?.id && pendingIds.has(s.id.toUpperCase())
+        const locks = readLocalStatusLocks();
+        const existingMap = new Map(
+          filterDeletedSubmissions(cachedSubmissions).map((s) => [s.id.toUpperCase(), s])
         );
-        const combined = mergeSubmissionLists(retainedLocal, filteredSupa);
+        const healedSupa: SubmissionRecord[] = [];
+        const protectedSupa = filteredSupa.map((remoteSub) => {
+          const localMatch = existingMap.get(remoteSub.id.toUpperCase());
+          const merged = localMatch
+            ? resolveMergedSubmission(localMatch, remoteSub, locks)
+            : enforceSubmissionStatusIntegrity(repairSubmissionFields(remoteSub), locks);
+          if (remoteSub.status === 'SUBMITTED' && merged.status !== 'SUBMITTED') {
+            healedSupa.push(merged);
+          }
+          return merged;
+        });
+
+        const pendingIds = getPendingLocalSyncIds();
+        const protectedIds = new Set(protectedSupa.map((s) => s.id.toUpperCase()));
+        const retainedLocal = cachedSubmissions.filter(
+          (s) => s?.id && pendingIds.has(s.id.toUpperCase()) && !protectedIds.has(s.id.toUpperCase())
+        );
+        const combined = mergeSubmissionLists(retainedLocal, protectedSupa);
         persistLightLocalCache(combined);
+
+        if (healedSupa.length > 0) {
+          upsertSubmissionsBatchToSupabase(healedSupa.slice(0, 20)).catch(() => {});
+        }
       }).catch(() => {});
     },
     () => {
@@ -1078,13 +1465,17 @@ export function initFirestoreSync() {
   const submissionsRef = collection(db, 'submissions');
   const surveysRef = collection(db, 'surveys');
 
-  // Muat daftar ID/sidik jari permohonan yang sudah dihapus dari Cloud agar tidak pernah hidup kembali lintas perangkat
+  // Muat daftar ID/sidik jari yang dihapus & pengunci status (status_locks) dari Cloud agar status tidak pernah mundur ke BARU
   loadDeletedRegistryFromCloud().catch(() => {});
+  loadStatusLocksFromCloud().catch(() => {});
 
   // Muat konfigurasi Supabase dari Cloud & sinkronkan bila aktif
   loadSupabaseConfigFromCloud().then(async (cfg) => {
     if (cfg && cfg.enabled) {
-      await loadDeletedRegistryFromCloud().catch(() => {});
+      await Promise.allSettled([
+        loadDeletedRegistryFromCloud(),
+        loadStatusLocksFromCloud()
+      ]);
       bindSupabaseRealtimeChannel();
       fetchSubmissionsFromSupabase().then((supaList) => {
         if (supaList.length > 0) {
@@ -1099,13 +1490,15 @@ export function initFirestoreSync() {
   onSupabaseConfigChange((cfg) => {
     if (cfg && cfg.enabled) {
       bindSupabaseRealtimeChannel();
-      fetchSubmissionsFromSupabase().then((supaList) => {
-        if (supaList.length > 0) {
-          const filteredSupa = filterDeletedSubmissions(supaList);
-          const combined = mergeSubmissionLists(filterDeletedSubmissions(cachedSubmissions), filteredSupa);
-          persistLightLocalCache(combined);
-        }
-      }).catch(() => {});
+      loadStatusLocksFromCloud().catch(() => {}).finally(() => {
+        fetchSubmissionsFromSupabase().then((supaList) => {
+          if (supaList.length > 0) {
+            const filteredSupa = filterDeletedSubmissions(supaList);
+            const combined = mergeSubmissionLists(filterDeletedSubmissions(cachedSubmissions), filteredSupa);
+            persistLightLocalCache(combined);
+          }
+        }).catch(() => {});
+      });
     } else if (unsubscribeSupabaseRealtime) {
       unsubscribeSupabaseRealtime();
       unsubscribeSupabaseRealtime = null;
@@ -1125,6 +1518,7 @@ export function initFirestoreSync() {
           (snapshot) => {
             const deletedIds = getDeletedSubmissionIds();
             const deletedFps = getDeletedFingerprints();
+            const locks = readLocalStatusLocks();
             const remoteList: SubmissionRecord[] = [];
             snapshot.forEach((d) => {
               const item = d.data() as SubmissionRecord;
@@ -1133,23 +1527,17 @@ export function initFirestoreSync() {
               }
             });
 
-            // Gabungkan file secara utuh agar supabaseStorageUrl, googleDriveViewUrl, cloudStorageUrl, fileChunkId, dan dataUrl TIDAK pernah hilang tertimpa
+            // Gabungkan status & file secara non-regresif agar status yang sudah ditetapkan TIDAK pernah mundur menjadi SUBMITTED
             const existingMap = new Map(cachedSubmissions.map((s) => [s.id.toUpperCase(), s]));
             const mergedList: SubmissionRecord[] = remoteList.map((remoteSub) => {
-              const repairedRemote = repairSubmissionFields(remoteSub);
+              const repairedRemote = enforceSubmissionStatusIntegrity(repairSubmissionFields(remoteSub), locks);
               const localSub = existingMap.get(remoteSub.id.toUpperCase());
               if (!localSub) return repairedRemote;
-
-              return repairSubmissionFields({
-                ...repairedRemote,
-                files: mergeFileLists(repairedRemote.files, localSub.files)
-              });
+              return resolveMergedSubmission(localSub, repairedRemote, locks);
             });
 
-            // HANYA pertahankan/kirim ulang permohonan yang benar-benar BARU dibuat di perangkat ini (pendingLocalSyncIds),
-            // JANGAN pernah mengirim ulang data cache lama perangkat lain yang sudah dihapus oleh petugas!
+            // HANYA pertahankan/kirim ulang permohonan yang benar-benar masih menunggu sinkronisasi (pendingLocalSyncIds)
             const remoteIds = new Set(remoteList.map((s) => s.id.toUpperCase()));
-            clearPendingLocalSyncIds(Array.from(remoteIds));
             const pendingIds = getPendingLocalSyncIds();
             const localUnsynced = cachedSubmissions
               .filter(
@@ -1160,7 +1548,7 @@ export function initFirestoreSync() {
                   pendingIds.has(s.id.toUpperCase()) &&
                   !isSubmissionDeleted(s, deletedIds, deletedFps)
               )
-              .map(repairSubmissionFields);
+              .map((s) => enforceSubmissionStatusIntegrity(repairSubmissionFields(s), locks));
 
             localUnsynced.slice(0, 5).forEach((unsyncedSub) => {
               try {
@@ -1258,6 +1646,7 @@ export async function fetchSubmissionsDirectFromCloud(includeFirestore: boolean 
   try {
     await Promise.allSettled([
       loadDeletedRegistryFromCloud(includeFirestore),
+      loadStatusLocksFromCloud(includeFirestore),
       !isSupabaseConfigured()
         ? Promise.race([
             loadSupabaseConfigFromCloud(),
@@ -1290,26 +1679,49 @@ export async function fetchSubmissionsDirectFromCloud(includeFirestore: boolean 
 
     const deletedIds = getDeletedSubmissionIds();
     const deletedFps = getDeletedFingerprints();
+    const locks = readLocalStatusLocks();
     const filteredFirestore = firestoreList.filter((s) => s?.id && !isSubmissionDeleted(s, deletedIds, deletedFps));
     const filteredSupabase = supabaseList.filter((s) => s?.id && !isSubmissionDeleted(s, deletedIds, deletedFps));
 
     if (firestoreList.length > 0 || supabaseList.length > 0 || supabaseReady) {
       const mergedRemote = mergeSubmissionLists(filteredFirestore, filteredSupabase);
+      const remoteIdSet = new Set(mergedRemote.map((s) => s.id.toUpperCase()));
       const pendingIds = getPendingLocalSyncIds();
+      // Pertahankan seluruh item lokal yang cocok ID-nya dengan remote agar status lokal yang baru diubah/terkunci tidak kalah oleh data server yang tertinggal
       const retainedLocal = cachedSubmissions.filter(
         (s) =>
           s?.id &&
           !isSubmissionDeleted(s, deletedIds, deletedFps) &&
-          (pendingIds.has(s.id.toUpperCase()) || (!supabaseReady && firestoreList.length === 0))
+          (remoteIdSet.has(s.id.toUpperCase()) ||
+            pendingIds.has(s.id.toUpperCase()) ||
+            (!supabaseReady && firestoreList.length === 0))
       );
-      const finalMerged = mergeSubmissionLists(retainedLocal, mergedRemote);
+      const finalMerged = applyStatusLocksToList(mergeSubmissionLists(retainedLocal, mergedRemote), locks);
       persistLightLocalCache(finalMerged);
+
+      // Pulihkan otomatis ke Supabase & status_locks bila terdeteksi status Firestore/Lock lebih maju dari Supabase
+      if (supabaseReady) {
+        const supabaseMap = new Map(filteredSupabase.map((s) => [s.id.toUpperCase(), s]));
+        const needSupaHeal = finalMerged.filter((s) => {
+          const remoteSupa = supabaseMap.get(s.id.toUpperCase());
+          return remoteSupa && remoteSupa.status === 'SUBMITTED' && s.status !== 'SUBMITTED';
+        });
+        if (needSupaHeal.length > 0) {
+          upsertSubmissionsBatchToSupabase(needSupaHeal.slice(0, 50)).catch(() => {});
+        }
+      }
+
+      const newLockEntries = recordStatusLocksLocally(finalMerged);
+      if (Object.keys(newLockEntries).length > 0) {
+        persistStatusLocksToCloud(newLockEntries).catch(() => {});
+      }
+
       return finalMerged;
     }
   } catch (err) {
     console.warn('Direct cloud fetch notice:', err);
   }
-  return filterDeletedSubmissions([...cachedSubmissions]);
+  return applyStatusLocksToList(filterDeletedSubmissions([...cachedSubmissions]));
 }
 
 export function saveSubmissions(list: SubmissionRecord[]): void {
@@ -1455,21 +1867,27 @@ export async function createNewSubmission(
 
 /**
  * Memperbarui data & tautan berkas permohonan ke Cloud (Supabase + Firestore)
+ * tanpa menimpa status yang sudah diproses petugas.
  */
 export async function syncSubmissionRecordToCloud(submission: SubmissionRecord): Promise<void> {
   if (isSubmissionDeleted(submission)) return;
+  const locks = readLocalStatusLocks();
   const index = cachedSubmissions.findIndex((item) => item.id.toUpperCase() === submission.id.toUpperCase());
+  const resolved = index >= 0
+    ? resolveMergedSubmission(cachedSubmissions[index], submission, locks)
+    : enforceSubmissionStatusIntegrity(repairSubmissionFields(submission), locks);
+
   if (index >= 0) {
-    cachedSubmissions[index] = submission;
+    cachedSubmissions[index] = resolved;
   } else {
-    cachedSubmissions = [submission, ...cachedSubmissions];
+    cachedSubmissions = [resolved, ...cachedSubmissions];
   }
   saveSubmissions([...cachedSubmissions]);
 
-  const safeData = sanitizeForFirestore(submission);
+  const safeData = sanitizeForFirestore(resolved);
   await Promise.allSettled([
-    isSupabaseConfigured() ? upsertSubmissionToSupabase(submission) : Promise.resolve(false),
-    setDoc(doc(db, 'submissions', submission.id), safeData, { merge: true })
+    isSupabaseConfigured() ? upsertSubmissionToSupabase(resolved) : Promise.resolve(false),
+    setDoc(doc(db, 'submissions', resolved.id), safeData, { merge: true })
   ]);
 }
 
@@ -1506,26 +1924,34 @@ export async function deleteSubmission(id: string): Promise<boolean> {
   return true;
 }
 
-export function updateSubmissionStatus(
+export async function updateSubmissionStatus(
   id: string,
   newStatus: ApplicationStatus,
   note: string,
   officerName: string,
   epaiGrade?: string
-): SubmissionRecord | null {
+): Promise<SubmissionRecord | null> {
   const index = cachedSubmissions.findIndex((item) => item.id.toUpperCase() === id.toUpperCase());
   if (index === -1) return null;
 
-  const current = cachedSubmissions[index];
+  const current = enforceSubmissionStatusIntegrity(cachedSubmissions[index]);
+
+  // Tetapkan status: berkas yang sudah diproses (DISETUJUI/SELESAI/VERIFIKASI/REVISI/DITOLAK) tidak pernah kembali menjadi BARU (SUBMITTED)
+  const effectiveStatus: ApplicationStatus =
+    current.status !== 'SUBMITTED' && newStatus === 'SUBMITTED'
+      ? current.status
+      : newStatus;
+
+  const nowIso = new Date().toISOString();
   const historyNote = epaiGrade 
     ? `${note ? note + ' ' : ''}[Penilaian Laporan: ${epaiGrade}]`
-    : (note || `Status diperbarui menjadi ${newStatus}`);
+    : (note || `Status diperbarui menjadi ${effectiveStatus}`);
 
   const updatedHistory = [
-    ...current.statusHistory,
+    ...(Array.isArray(current.statusHistory) ? current.statusHistory : []),
     {
-      status: newStatus,
-      timestamp: new Date().toISOString(),
+      status: effectiveStatus,
+      timestamp: nowIso,
       note: historyNote,
       officerName: officerName || 'Petugas Bimas Islam'
     }
@@ -1533,32 +1959,77 @@ export function updateSubmissionStatus(
 
   const updatedRecord: SubmissionRecord = {
     ...current,
-    status: newStatus,
+    status: effectiveStatus,
     officerNotes: note,
     statusHistory: updatedHistory,
     ...(epaiGrade ? { epaiGrade } : {})
   };
 
-  // 1. Update local cache
+  // 1. Update cache lokal, status lock permanen, raw archive, & tandai pending agar tidak tertimpa realtime selama proses simpan
+  markPendingLocalSyncId(updatedRecord.id);
   cachedSubmissions[index] = updatedRecord;
+  const newLocks = recordStatusLocksLocally([updatedRecord]);
   saveSubmissions([...cachedSubmissions]);
 
-  // 2. Persist to Supabase & Firestore cloud
-  (async () => {
-    const safeData = sanitizeForFirestore(updatedRecord);
-    const results = await Promise.allSettled([
-      isSupabaseConfigured() ? upsertSubmissionToSupabase(updatedRecord) : Promise.resolve(false),
-      setDoc(doc(db, 'submissions', updatedRecord.id), safeData, { merge: true })
-    ]);
-    if (results[1].status === 'rejected') {
-      console.error('Failed to update submission in Firestore:', results[1].reason);
-      try {
-        handleFirestoreError(results[1].reason, OperationType.UPDATE, `submissions/${updatedRecord.id}`);
-      } catch {
-        // error logged
-      }
+  if (cachedRawDbSubmissions.length > 0) {
+    const rawIdx = cachedRawDbSubmissions.findIndex((item) => item.id.toUpperCase() === id.toUpperCase());
+    if (rawIdx >= 0) {
+      const nextRaw = [...cachedRawDbSubmissions];
+      nextRaw[rawIdx] = {
+        ...nextRaw[rawIdx],
+        status: effectiveStatus,
+        statusHistory: updatedHistory,
+        ...(epaiGrade ? { epaiGrade } : {})
+      };
+      saveRawDbSubmissions(nextRaw);
     }
-  })();
+  }
+
+  // 2. Pastikan konfigurasi Supabase siap & simpan ke Supabase, Firestore, serta Cloud Status Lock secara serentak
+  if (!isSupabaseConfigured()) {
+    await Promise.race([
+      loadSupabaseConfigFromCloud(),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000))
+    ]).catch(() => null);
+  }
+
+  const supabaseEnabled = isSupabaseConfigured();
+  const safeData = sanitizeForFirestore(updatedRecord);
+  const raceTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
+    Promise.race([promise, new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))]);
+
+  const [supabaseRes, firestoreRes] = await Promise.all([
+    supabaseEnabled
+      ? raceTimeout(upsertSubmissionToSupabase(updatedRecord).catch(() => false), 8000, false)
+      : Promise.resolve(false),
+    raceTimeout(
+      setDoc(doc(db, 'submissions', updatedRecord.id), safeData, { merge: true })
+        .then(() => 'ok' as const)
+        .catch((err) => {
+          console.error('Failed to update submission in Firestore:', err);
+          try {
+            handleFirestoreError(err, OperationType.UPDATE, `submissions/${updatedRecord.id}`);
+          } catch {
+            // error logged
+          }
+          return 'error' as const;
+        }),
+      5000,
+      'timeout' as const
+    ),
+    persistStatusLocksToCloud(newLocks)
+  ]);
+
+  if (supabaseEnabled && !supabaseRes) {
+    // Coba ulang sekali lagi di latar belakang; pertahankan pending sync bila gagal agar tidak tertimpa Supabase lama
+    upsertSubmissionToSupabase(updatedRecord)
+      .then((ok) => {
+        if (ok) clearPendingLocalSyncIds([updatedRecord.id]);
+      })
+      .catch(() => {});
+  } else if (supabaseRes || firestoreRes === 'ok') {
+    clearPendingLocalSyncIds([updatedRecord.id]);
+  }
 
   return updatedRecord;
 }
@@ -1575,7 +2046,7 @@ export async function resubmitSubmissionRevision(
   const index = cachedSubmissions.findIndex((item) => item.id.toUpperCase() === id.toUpperCase());
   if (index === -1) return null;
 
-  const current = cachedSubmissions[index];
+  const current = enforceSubmissionStatusIntegrity(cachedSubmissions[index]);
 
   // 1. Store any new file dataUrls into IndexedDB permanently
   if (updatedFiles && updatedFiles.length > 0) {
@@ -1588,6 +2059,11 @@ export async function resubmitSubmissionRevision(
     });
   }
 
+  const nextStatus: ApplicationStatus =
+    current.status === 'APPROVED' || current.status === 'COMPLETED' || current.status === 'REJECTED'
+      ? current.status
+      : 'VERIFYING';
+
   const revisionNoteText = applicantNote?.trim()
     ? `Pemohon telah mengunggah perbaikan berkas: "${applicantNote.trim()}". Berkas siap diverifikasi ulang.`
     : 'Pemohon telah mengunggah perbaikan berkas yang diminta. Berkas siap diverifikasi ulang.';
@@ -1595,7 +2071,7 @@ export async function resubmitSubmissionRevision(
   const updatedHistory = [
     ...current.statusHistory,
     {
-      status: 'VERIFYING' as ApplicationStatus,
+      status: nextStatus,
       timestamp: new Date().toISOString(),
       note: revisionNoteText,
       officerName: 'Pemohon (Unggah Perbaikan)'
@@ -1605,12 +2081,14 @@ export async function resubmitSubmissionRevision(
   const updatedRecord: SubmissionRecord = {
     ...current,
     files: updatedFiles,
-    status: 'VERIFYING',
+    status: nextStatus,
     statusHistory: updatedHistory
   };
 
-  // 2. Update local cache & localStorage
+  // 2. Update local cache, status lock & localStorage
+  markPendingLocalSyncId(updatedRecord.id);
   cachedSubmissions[index] = updatedRecord;
+  const newLocks = recordStatusLocksLocally([updatedRecord]);
   saveSubmissions([...cachedSubmissions]);
 
   // 3. Persist to Supabase & Firestore cloud (dengan batas waktu aman agar tidak macet)
@@ -1622,7 +2100,7 @@ export async function resubmitSubmissionRevision(
       new Promise<T>((resolve) => setTimeout(() => resolve(timeoutVal), ms))
     ]);
 
-  await Promise.all([
+  const [supabaseSaved] = await Promise.all([
     supabaseEnabled
       ? raceTimeout(upsertSubmissionToSupabase(updatedRecord).catch(() => false), 8000, false)
       : Promise.resolve(false),
@@ -1637,8 +2115,13 @@ export async function resubmitSubmissionRevision(
       }),
       supabaseEnabled ? 4000 : 6000,
       undefined
-    )
+    ),
+    persistStatusLocksToCloud(newLocks)
   ]);
+
+  if (!supabaseEnabled || supabaseSaved) {
+    clearPendingLocalSyncIds([updatedRecord.id]);
+  }
 
   return updatedRecord;
 }
@@ -1728,6 +2211,12 @@ export function getServiceStatistics() {
  * Menyinkronkan atau mengimpor data permohonan dari Google Drive & Google Sheets
  * Mencegah duplikasi data, menggabungkan tautan berkas, menyimpan ke Firestore, dan memperbarui cache lokal
  */
+function getLocalDateKey(isoOrDate?: string): string {
+  const d = parseDateSafe(isoOrDate);
+  if (isNaN(d.getTime())) return '';
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 export async function importOrSyncSubmissions(
   incomingSubmissions: SubmissionRecord[]
 ): Promise<{ added: number; updated: number; total: number }> {
@@ -1735,38 +2224,95 @@ export async function importOrSyncSubmissions(
     return { added: 0, updated: 0, total: cachedSubmissions.length };
   }
 
-  await loadDeletedRegistryFromCloud().catch(() => {});
+  await Promise.allSettled([
+    loadDeletedRegistryFromCloud(),
+    loadStatusLocksFromCloud()
+  ]);
   const deletedIds = getDeletedSubmissionIds();
   const deletedFps = getDeletedFingerprints();
+  const locks = readLocalStatusLocks();
   let added = 0;
   let updated = 0;
   const currentMap = new Map<string, SubmissionRecord>();
   const currentFingerprintToKey = new Map<string, string>();
-  cachedSubmissions.forEach((s) => {
-    if (!s?.id || isSubmissionDeleted(s, deletedIds, deletedFps)) return;
-    const key = s.id.toUpperCase();
-    currentMap.set(key, s);
+  const currentNameDateToKey = new Map<string, string>();
+  const currentDriveUrlToKey = new Map<string, string>();
+
+  const registerKeysForRecord = (s: SubmissionRecord, key: string) => {
     const fp = getSubmissionFingerprint(s);
     if (fp) currentFingerprintToKey.set(fp, key);
+
+    const cleanName = (s.applicantName || '').trim().toLowerCase();
+    const dateKey = getLocalDateKey(s.submittedAt);
+    if (
+      cleanName &&
+      cleanName !== '-' &&
+      cleanName !== 'pemohon layanan' &&
+      !isLooksLikeServiceName(cleanName, s.serviceTitle) &&
+      dateKey
+    ) {
+      currentNameDateToKey.set(`${cleanName}|${s.serviceId}|${dateKey}`, key);
+    }
+
+    (s.files || []).forEach((f) => {
+      if (f?.googleDriveViewUrl) {
+        currentDriveUrlToKey.set(f.googleDriveViewUrl.toLowerCase(), key);
+      }
+    });
+  };
+
+  cachedSubmissions.forEach((rawS) => {
+    if (!rawS?.id || isSubmissionDeleted(rawS, deletedIds, deletedFps)) return;
+    const s = enforceSubmissionStatusIntegrity(repairSubmissionFields(rawS), locks);
+    const key = s.id.toUpperCase();
+    currentMap.set(key, s);
+    registerKeysForRecord(s, key);
   });
 
   const itemsToPersist: SubmissionRecord[] = [];
 
   for (const rawItem of incomingSubmissions) {
     if (!rawItem.id) continue;
-    const item = repairSubmissionFields(rawItem);
+    const item = enforceSubmissionStatusIntegrity(repairSubmissionFields(rawItem), locks);
     if (isSubmissionDeleted(item, deletedIds, deletedFps)) continue;
 
     let key = item.id.toUpperCase();
-    const itemFp = getSubmissionFingerprint(item);
     let existing = currentMap.get(key);
 
-    // Jika baris Google Sheet tidak punya ID unik dan sudah cocok dengan sidik jari data yang ada, jangan duplikasi
+    // Cocokkan berdasarkan sidik jari (menit + layanan + pemohon)
+    const itemFp = getSubmissionFingerprint(item);
     if (!existing && itemFp && currentFingerprintToKey.has(itemFp)) {
       const matchedKey = currentFingerprintToKey.get(itemFp)!;
       existing = currentMap.get(matchedKey);
-      if (existing) {
-        key = matchedKey;
+      if (existing) key = matchedKey;
+    }
+
+    // Cocokkan berdasarkan nama pemohon + layanan + tanggal yang sama (mencegah duplikasi berstatus BARU akibat perbedaan zona waktu / ketiadaan ID di Google Sheet)
+    if (!existing) {
+      const cleanName = (item.applicantName || '').trim().toLowerCase();
+      const dateKey = getLocalDateKey(item.submittedAt);
+      if (cleanName && cleanName !== '-' && cleanName !== 'pemohon layanan' && dateKey) {
+        const matchedKey = currentNameDateToKey.get(`${cleanName}|${item.serviceId}|${dateKey}`);
+        if (matchedKey) {
+          existing = currentMap.get(matchedKey);
+          if (existing) key = matchedKey;
+        }
+      }
+    }
+
+    // Cocokkan berdasarkan tautan file Google Drive yang sama persis
+    if (!existing && Array.isArray(item.files)) {
+      for (const f of item.files) {
+        if (f?.googleDriveViewUrl) {
+          const matchedKey = currentDriveUrlToKey.get(f.googleDriveViewUrl.toLowerCase());
+          if (matchedKey) {
+            existing = currentMap.get(matchedKey);
+            if (existing) {
+              key = matchedKey;
+              break;
+            }
+          }
+        }
       }
     }
 
@@ -1792,48 +2338,20 @@ export async function importOrSyncSubmissions(
     }
 
     if (existing) {
-      // Data sudah ada: perbarui tautan berkas Google Drive & perbaiki nama/telepon jika sebelumnya korup
-      const mergedFiles = [...(existing.files || [])].filter(isPureUploadedFile);
-      (item.files || []).filter(isPureUploadedFile).forEach(nf => {
-        if (!mergedFiles.some(mf => mf.fileName === nf.fileName || (nf.googleDriveViewUrl && mf.googleDriveViewUrl === nf.googleDriveViewUrl))) {
-          mergedFiles.push(nf);
-        }
-      });
-
-      // Prioritize valid applicant name and phone
-      const finalName = (!isLooksLikeServiceName(item.applicantName, item.serviceTitle) && item.applicantName && item.applicantName !== 'Pemohon Layanan')
-        ? item.applicantName
-        : (!isLooksLikeServiceName(existing.applicantName, existing.serviceTitle) ? existing.applicantName : item.applicantName);
-
-      const finalPhone = (!isTimestampOrDateString(item.phone) && item.phone && item.phone !== '081234567890' && item.phone !== '-')
-        ? item.phone
-        : (!isTimestampOrDateString(existing.phone) && existing.phone !== '-' ? existing.phone : item.phone);
-
-      const merged: SubmissionRecord = {
-        ...existing,
-        ...item,
-        id: existing.id,
-        verificationCode: existing.verificationCode || item.verificationCode,
-        applicantName: finalName || existing.applicantName,
-        phone: finalPhone || existing.phone,
-        status: existing.status || item.status,
-        statusHistory: existing.statusHistory && existing.statusHistory.length > 0 ? existing.statusHistory : item.statusHistory,
-        files: mergedFiles.filter(isPureUploadedFile)
-      };
+      const merged = resolveMergedSubmission(existing, item, locks);
       currentMap.set(key, merged);
-      if (itemFp) currentFingerprintToKey.set(itemFp, key);
+      registerKeysForRecord(merged, key);
       updated++;
     } else {
-      // Data baru dari Google Drive/Sheet: tambahkan ke sistem dengan validasi berkas upload murni
-      const cleanItem = repairSubmissionFields(item);
+      const cleanItem = enforceSubmissionStatusIntegrity(repairSubmissionFields(item), locks);
       currentMap.set(key, cleanItem);
-      if (itemFp) currentFingerprintToKey.set(itemFp, key);
+      registerKeysForRecord(cleanItem, key);
       added++;
       itemsToPersist.push(cleanItem);
     }
   }
 
-  const resultList = Array.from(currentMap.values());
+  const resultList = applyStatusLocksToList(Array.from(currentMap.values()), locks);
   resultList.sort((a, b) => parseDateSafe(b.submittedAt).getTime() - parseDateSafe(a.submittedAt).getTime());
 
   persistLightLocalCache(resultList);

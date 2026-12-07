@@ -79,7 +79,9 @@ import {
   fetchSubmissionsDirectFromCloud,
   getStoredDbTotalRows,
   getStoredRawDbSubmissions,
-  saveStoredDbTotalRows
+  saveStoredDbTotalRows,
+  applyStatusLocksToList,
+  getSubmissionFingerprint
 } from '../utils/storage';
 import { generateStatusUpdateWAMessage, openWhatsAppChat } from '../utils/whatsapp';
 import { SERVICES_LIST } from '../data/services';
@@ -126,6 +128,7 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
   const [rawDbSubmissions, setRawDbSubmissions] = useState<SubmissionRecord[]>(getStoredRawDbSubmissions());
   const [filterHistoryMonth, setFilterHistoryMonth] = useState<string>('ALL');
   const [filterHistoryYear, setFilterHistoryYear] = useState<string>('ALL');
+  const hasReconciledCloudRef = React.useRef(false);
 
   // Pengaturan Urutan Permohonan (Default: NEWEST - Terbaru Dahulu di baris paling atas)
   const [sortOrder, setSortOrder] = useState<'NEWEST' | 'OLDEST'>('NEWEST');
@@ -332,6 +335,16 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
   };
 
   React.useEffect(() => {
+    // Sinkronkan & pulihkan status terkini dari Cloud (Firestore & Supabase) saat panel petugas dibuka pertama kali
+    if (!hasReconciledCloudRef.current) {
+      hasReconciledCloudRef.current = true;
+      fetchSubmissionsDirectFromCloud(true)
+        .then(() => {
+          onRefreshSubmissions();
+        })
+        .catch(() => {});
+    }
+
     // Sinkronkan permohonan terkini langsung saat panel petugas dibuka
     autoSyncDriveAndSheetSubmissions();
 
@@ -643,36 +656,38 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
     setSaveSuccessNotice(false);
   };
 
-  const handleStatusUpdateSubmit = (sendWA: boolean = false) => {
+  const handleStatusUpdateSubmit = async (sendWA: boolean = false) => {
     if (!selectedSubmission) return;
 
     setIsSaving(true);
-    const updated = updateSubmissionStatus(
-      selectedSubmission.id,
-      newStatus,
-      officerNote,
-      officerName,
-      isEpaiSubmission(selectedSubmission) ? (epaiGrade || undefined) : undefined
-    );
+    try {
+      const updated = await updateSubmissionStatus(
+        selectedSubmission.id,
+        newStatus,
+        officerNote,
+        officerName,
+        isEpaiSubmission(selectedSubmission) ? (epaiGrade || undefined) : undefined
+      );
 
-    setTimeout(() => {
-      setIsSaving(false);
       setSaveSuccessNotice(true);
       onRefreshSubmissions();
 
       if (updated) {
         setSelectedSubmission(updated);
+        setNewStatus(updated.status);
         if (sendWA) {
           const msg = generateStatusUpdateWAMessage(
-            updated, 
-            newStatus, 
+            updated,
+            updated.status,
             officerNote,
             isEpaiSubmission(updated) ? (epaiGrade || undefined) : undefined
           );
           openWhatsAppChat(updated.phone || '', msg);
         }
       }
-    }, 400);
+    } finally {
+      setIsSaving(false);
+    }
   };
 
   const safeSubmissions = Array.isArray(submissions) ? submissions : [];
@@ -707,9 +722,38 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
     })
   )).sort((a, b) => Number(b) - Number(a));
 
+  const enrichedRawDbSubmissions = React.useMemo(() => {
+    if (rawDbSubmissions.length === 0) return safeSubmissions;
+    const byId = new Map<string, SubmissionRecord>();
+    const byFp = new Map<string, SubmissionRecord>();
+    safeSubmissions.forEach((s) => {
+      if (!s?.id) return;
+      byId.set(s.id.toUpperCase(), s);
+      const fp = getSubmissionFingerprint(s);
+      if (fp) byFp.set(fp, s);
+    });
+
+    const syncedRaw = rawDbSubmissions.map((r) => {
+      const fp = getSubmissionFingerprint(r);
+      const match = (r?.id ? byId.get(r.id.toUpperCase()) : undefined) || (fp ? byFp.get(fp) : undefined);
+      if (!match) return r;
+      if (match.status !== 'SUBMITTED' || (match.statusHistory?.length || 0) > (r.statusHistory?.length || 0)) {
+        return {
+          ...r,
+          status: match.status,
+          statusHistory: match.statusHistory,
+          epaiGrade: match.epaiGrade || r.epaiGrade
+        };
+      }
+      return r;
+    });
+
+    return applyStatusLocksToList(syncedRaw);
+  }, [rawDbSubmissions, safeSubmissions]);
+
   // Pool permohonan yang aktif ditampilkan saat ini (ALL: 100% permohonan resmi unik, RAW_DATABASE: seluruh baris spreadsheet)
   const activePool = activeViewTab === 'RAW_DATABASE'
-    ? (rawDbSubmissions.length > 0 ? rawDbSubmissions : safeSubmissions)
+    ? enrichedRawDbSubmissions
     : (activeViewTab === 'ALL' 
         ? safeSubmissions 
         : (activeViewTab === 'CURRENT_MONTH' ? currentMonthSubmissions : historySubmissions));
@@ -2218,7 +2262,12 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
                       onChange={(e) => setNewStatus(e.target.value as ApplicationStatus)}
                       className="w-full px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-900 font-semibold focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:bg-white"
                     >
-                      <option value="SUBMITTED">Diajukan / Berkas Masuk</option>
+                      <option
+                        value="SUBMITTED"
+                        disabled={selectedSubmission.status !== 'SUBMITTED'}
+                      >
+                        Diajukan / Berkas Masuk{selectedSubmission.status !== 'SUBMITTED' ? ' (Terkunci)' : ''}
+                      </option>
                       <option value="VERIFYING">Sedang Diverifikasi</option>
                       <option value="REVIEW">Proses Telaah / Pengukuran</option>
                       <option value="APPROVED">Disetujui</option>
