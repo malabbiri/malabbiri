@@ -17,7 +17,8 @@
         "submittedAt": { "type": "string" },
         "status": { "type": "string" },
         "verificationCode": { "type": "string" },
-        "officerNotes": { "type": "string" }
+        "officerNotes": { "type": "string" },
+        "epaiGrade": { "type": "string" }
       },
       "required": ["id", "serviceId", "serviceTitle", "applicantName", "phone", "address", "submittedAt", "status", "verificationCode"]
     },

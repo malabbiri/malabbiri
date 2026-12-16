@@ -81,7 +81,8 @@ import {
   getStoredRawDbSubmissions,
   saveStoredDbTotalRows,
   applyStatusLocksToList,
-  getSubmissionFingerprint
+  getSubmissionFingerprint,
+  extractDriveFileIdFromUrl
 } from '../utils/storage';
 import { generateStatusUpdateWAMessage, openWhatsAppChat } from '../utils/whatsapp';
 import { SERVICES_LIST } from '../data/services';
@@ -726,16 +727,30 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
     if (rawDbSubmissions.length === 0) return safeSubmissions;
     const byId = new Map<string, SubmissionRecord>();
     const byFp = new Map<string, SubmissionRecord>();
+    const byDriveId = new Map<string, SubmissionRecord>();
     safeSubmissions.forEach((s) => {
       if (!s?.id) return;
       byId.set(s.id.toUpperCase(), s);
       const fp = getSubmissionFingerprint(s);
       if (fp) byFp.set(fp, s);
+      (s.files || []).forEach((f) => {
+        const fid = f?.googleDriveFileId || extractDriveFileIdFromUrl(f?.googleDriveViewUrl);
+        if (fid) byDriveId.set(fid, s);
+      });
     });
 
     const syncedRaw = rawDbSubmissions.map((r) => {
       const fp = getSubmissionFingerprint(r);
-      const match = (r?.id ? byId.get(r.id.toUpperCase()) : undefined) || (fp ? byFp.get(fp) : undefined);
+      let match = (r?.id ? byId.get(r.id.toUpperCase()) : undefined) || (fp ? byFp.get(fp) : undefined);
+      if (!match && Array.isArray(r.files)) {
+        for (const f of r.files) {
+          const fid = f?.googleDriveFileId || extractDriveFileIdFromUrl(f?.googleDriveViewUrl);
+          if (fid && byDriveId.has(fid)) {
+            match = byDriveId.get(fid);
+            break;
+          }
+        }
+      }
       if (!match) return r;
       if (match.status !== 'SUBMITTED' || (match.statusHistory?.length || 0) > (r.statusHistory?.length || 0)) {
         return {
@@ -2351,6 +2366,9 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
                               type="button"
                               onClick={() => {
                                 setEpaiGrade(opt.grade);
+                                if (newStatus === 'SUBMITTED') {
+                                  setNewStatus('APPROVED');
+                                }
                                 if (!officerNote) {
                                   setOfficerNote(`Laporan bulanan e-PAI telah diverifikasi dan memperoleh predikat: ${opt.grade}.`);
                                 }

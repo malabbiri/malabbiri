@@ -107,7 +107,28 @@ CREATE POLICY "malabbiri_surveys_update"
   USING (true)
   WITH CHECK (true);
 
--- 4. Aktifkan Supabase Realtime agar data langsung muncul di HP & Laptop Petugas
+-- 4B. Trigger Perlindungan Status 100%: Cegah status yang sudah diproses kembali ke SUBMITTED
+CREATE OR REPLACE FUNCTION public.prevent_submission_status_regression()
+RETURNS TRIGGER AS $$
+BEGIN
+  IF OLD.status IS NOT NULL AND OLD.status <> 'SUBMITTED' AND NEW.status = 'SUBMITTED' THEN
+    NEW.status := OLD.status;
+    NEW.epai_grade := COALESCE(NULLIF(NEW.epai_grade, ''), OLD.epai_grade);
+    IF jsonb_array_length(COALESCE(OLD.status_history, '[]'::jsonb)) > jsonb_array_length(COALESCE(NEW.status_history, '[]'::jsonb)) THEN
+      NEW.status_history := OLD.status_history;
+    END IF;
+  END IF;
+  RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_prevent_submission_status_regression ON public.submissions;
+CREATE TRIGGER trg_prevent_submission_status_regression
+  BEFORE UPDATE ON public.submissions
+  FOR EACH ROW
+  EXECUTE FUNCTION public.prevent_submission_status_regression();
+
+-- 5. Aktifkan Supabase Realtime agar data langsung muncul di HP & Laptop Petugas
 DO $$
 BEGIN
   IF NOT EXISTS (

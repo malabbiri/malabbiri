@@ -95,8 +95,8 @@ export default function App() {
     // 1. Muat data instan dari cache lokal
     loadData();
 
-    // 2. Tarik data permohonan terkini langsung dari Cloud Firestore (multi-perangkat real-time)
-    fetchSubmissionsDirectFromCloud().then((latest) => {
+    // 2. Tarik data permohonan terkini langsung dari Cloud (Firestore & Supabase) agar status yang sudah disetujui selalu konsisten
+    fetchSubmissionsDirectFromCloud(true).then((latest) => {
       if (latest && latest.length > 0) {
         setSubmissions(latest);
       }

@@ -16,7 +16,11 @@ service cloud.firestore {
                     && request.resource.data.serviceTitle is string
                     && request.resource.data.status is string;
       allow update: if isValidId(submissionId)
-                    && request.resource.data.id == resource.data.id;
+                    && request.resource.data.id == resource.data.id
+                    && request.resource.data.status is string
+                    && (!('status' in resource.data)
+                        || resource.data.status == 'SUBMITTED'
+                        || request.resource.data.status != 'SUBMITTED');
       allow delete: if isValidId(submissionId);
     }
 
