@@ -10,7 +10,7 @@ const SETTING_DOC_ID = 'google_drive_integration';
 // In-memory cache
 let cachedScriptUrl: string | null = null;
 
-export const DEFAULT_SCRIPT_TEMPLATE = `/**
+export const DEFAULT_SCRIPT_TEMPLATE = String.raw`/**
  * WEBHOOK GOOGLE DRIVE & GOOGLE SHEET MALA'BIRI BIMAS ISLAM KEMENAG GOWA
  * 1. Menerima unggahan berkas asli pemohon dan menyimpannya ke Google Drive Kantor (100% Gratis).
  * 2. Merekam otomatis seluruh data identitas pemohon ke Google Sheets Kantor secara realtime.
@@ -182,7 +182,7 @@ function recordSubmissionToSheet(data) {
     var submittedAt = data.submittedAt ? new Date(data.submittedAt).toLocaleString("id-ID", { timeZone: "Asia/Makassar" }) : new Date().toLocaleString("id-ID", { timeZone: "Asia/Makassar" });
     var fileLinks = "";
     if (data.fileUrls && Array.isArray(data.fileUrls)) {
-      fileLinks = data.fileUrls.join("\\n");
+      fileLinks = data.fileUrls.join("\n");
     } else if (data.filesCount) {
       fileLinks = data.filesCount + " berkas di Google Drive";
     }
@@ -313,7 +313,7 @@ function updateSubmissionStatusInSheet(data) {
     }
 
     if (idxFiles > -1 && data.fileUrls && data.fileUrls.length > 0) {
-      var linksStr = Array.isArray(data.fileUrls) ? data.fileUrls.join("\\n") : data.fileUrls.toString();
+      var linksStr = Array.isArray(data.fileUrls) ? data.fileUrls.join("\n") : data.fileUrls.toString();
       if (linksStr) {
         sheet.getRange(matchedRowNum, idxFiles + 1).setValue(linksStr);
       }
@@ -321,14 +321,14 @@ function updateSubmissionStatusInSheet(data) {
 
     if (idxNotes > -1 && (data.statusLabel || data.notes || data.epaiGrade)) {
       var existingNote = (values[matchedRowNum - 1][idxNotes] || "").toString();
-      var cleanBaseNote = existingNote.replace(/\\n?\\[STATUS TERKINI:[^\\]]*\\]/g, "").trim();
+      var cleanBaseNote = existingNote.replace(/\n?\[STATUS TERKINI:[^\]]*\]/g, "").trim();
       var statusParts = [];
       if (data.statusLabel) statusParts.push(data.statusLabel);
       if (data.epaiGrade) statusParts.push("Nilai e-PAI: " + data.epaiGrade);
       if (data.officerName) statusParts.push("Petugas: " + data.officerName);
       if (data.notes) statusParts.push("Catatan: " + data.notes);
       var stamp = "[STATUS TERKINI: " + statusParts.join(" | ") + "]";
-      var nextNoteVal = cleanBaseNote ? (cleanBaseNote + "\\n" + stamp) : stamp;
+      var nextNoteVal = cleanBaseNote ? (cleanBaseNote + "\n" + stamp) : stamp;
       sheet.getRange(matchedRowNum, idxNotes + 1).setValue(nextNoteVal);
     }
 
