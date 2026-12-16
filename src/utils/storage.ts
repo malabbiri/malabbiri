@@ -33,6 +33,7 @@ import {
   fetchSurveysFromSupabase,
   subscribeToSupabaseRealtime
 } from './supabaseSync';
+import { syncSubmissionBackupToGoogleSheet } from './googleAppsScript';
 
 const SUBMISSIONS_KEY = 'malabbiri_submissions_v3';
 const SURVEYS_KEY = 'malabbiri_surveys_v3';
@@ -1889,6 +1890,9 @@ export async function syncSubmissionRecordToCloud(submission: SubmissionRecord):
     isSupabaseConfigured() ? upsertSubmissionToSupabase(resolved) : Promise.resolve(false),
     setDoc(doc(db, 'submissions', resolved.id), safeData, { merge: true })
   ]);
+
+  // Sinkronkan juga pembaruan tautan berkas/status ke Google Sheets kantor tanpa memblokir UI
+  syncSubmissionBackupToGoogleSheet(resolved).catch(() => {});
 }
 
 export async function deleteSubmission(id: string): Promise<boolean> {
@@ -2031,6 +2035,9 @@ export async function updateSubmissionStatus(
     clearPendingLocalSyncIds([updatedRecord.id]);
   }
 
+  // Backup perubahan status, nilai EPAI, & catatan petugas ke Google Sheets kantor secara otomatis
+  syncSubmissionBackupToGoogleSheet(updatedRecord, note).catch(() => {});
+
   return updatedRecord;
 }
 
@@ -2122,6 +2129,9 @@ export async function resubmitSubmissionRevision(
   if (!supabaseEnabled || supabaseSaved) {
     clearPendingLocalSyncIds([updatedRecord.id]);
   }
+
+  // Perbarui tautan berkas revisi & status Verifikasi pada baris Google Sheets yang sama
+  syncSubmissionBackupToGoogleSheet(updatedRecord, revisionNoteText).catch(() => {});
 
   return updatedRecord;
 }

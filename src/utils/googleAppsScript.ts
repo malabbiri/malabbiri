@@ -50,6 +50,13 @@ function doPost(e) {
         .setMimeType(ContentService.MimeType.JSON);
     }
 
+    // ACTION 0B: PERBARUI STATUS & TAUTAN BERKAS PERMOHONAN YANG SUDAH ADA DI GOOGLE SHEETS
+    if (data.action === "update_submission_status") {
+      var updateResult = updateSubmissionStatusInSheet(data);
+      return ContentService.createTextOutput(JSON.stringify(updateResult))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
     // ACTION 1: SIMPAN DATA IDENTITAS PEMOHON KE GOOGLE SHEETS
     if (data.action === "record_submission" || data.applicantName) {
       var sheetResult = recordSubmissionToSheet(data);
@@ -196,6 +203,42 @@ function recordSubmissionToSheet(data) {
       data.notes || (data.formData ? JSON.stringify(data.formData) : "-")
     ];
 
+    // Cegah baris ganda: jika Nomor Tiket (ID) sudah ada di sheet, perbarui baris tersebut
+    var targetId = (data.id || "").toString().trim().toUpperCase();
+    if (targetId && targetId !== "-" && targetId.length >= 4 && sheet.getLastRow() > 1) {
+      var lastCol = Math.max(sheet.getLastColumn(), 13);
+      var allRows = sheet.getRange(1, 1, sheet.getLastRow(), lastCol).getValues();
+      var hdrs = allRows[0].map(function(h) { return (h || "").toString().trim().toLowerCase(); });
+      var colId = hdrs.findIndex(function(h) { return h.indexOf("tiket") > -1 || (h.indexOf("id") > -1 && h.indexOf("masjid") === -1); });
+      var colStatus = hdrs.findIndex(function(h) { return h.indexOf("status") > -1; });
+      var colFilesCount = hdrs.findIndex(function(h) { return h.indexOf("jumlah") > -1 && h.indexOf("berkas") > -1; });
+      var colFiles = hdrs.findIndex(function(h) { return h.indexOf("tautan") > -1 || h.indexOf("drive") > -1 || h.indexOf("link") > -1; });
+
+      if (colId > -1) {
+        for (var r = 1; r < allRows.length; r++) {
+          var existingRowId = (allRows[r][colId] || "").toString().trim().toUpperCase();
+          if (existingRowId === targetId) {
+            var rowNum = r + 1;
+            if (colStatus > -1 && data.status) {
+              sheet.getRange(rowNum, colStatus + 1).setValue(data.status);
+            }
+            if (colFilesCount > -1 && typeof data.filesCount === "number") {
+              sheet.getRange(rowNum, colFilesCount + 1).setValue(data.filesCount);
+            }
+            if (colFiles > -1 && fileLinks) {
+              sheet.getRange(rowNum, colFiles + 1).setValue(fileLinks);
+            }
+            return {
+              status: "success",
+              message: "Data pemohon diperbarui di Google Sheets",
+              spreadsheetUrl: spreadsheet.getUrl(),
+              rowNumber: rowNum
+            };
+          }
+        }
+      }
+    }
+
     sheet.appendRow(newRow);
 
     return {
@@ -208,6 +251,97 @@ function recordSubmissionToSheet(data) {
     return {
       status: "error",
       message: "Gagal mencatat ke sheet: " + err.toString()
+    };
+  }
+}
+
+/**
+ * Memperbarui Status Permohonan & Tautan Berkas pada baris yang cocok di Google Sheets
+ */
+function updateSubmissionStatusInSheet(data) {
+  try {
+    var targetId = (data.id || "").toString().trim().toUpperCase();
+    if (!targetId) {
+      return { status: "error", message: "ID permohonan kosong" };
+    }
+
+    var spreadsheet = getTargetSpreadsheet();
+    var sheet = spreadsheet.getSheetByName("Data Permohonan") || spreadsheet.getSheets()[0];
+    var lastRow = sheet.getLastRow();
+    var lastCol = sheet.getLastColumn();
+
+    if (lastRow <= 1) {
+      if (data.fallbackRecord) {
+        return recordSubmissionToSheet(data.fallbackRecord);
+      }
+      return { status: "not_found", message: "Sheet belum memiliki data" };
+    }
+
+    var values = sheet.getRange(1, 1, lastRow, lastCol).getValues();
+    var headers = values[0].map(function(h) { return (h || "").toString().trim().toLowerCase(); });
+
+    var idxId = headers.findIndex(function(h) { return h.indexOf("tiket") > -1 || (h.indexOf("id") > -1 && h.indexOf("masjid") === -1); });
+    var idxStatus = headers.findIndex(function(h) { return h.indexOf("status") > -1; });
+    var idxFilesCount = headers.findIndex(function(h) { return h.indexOf("jumlah") > -1 && h.indexOf("berkas") > -1; });
+    var idxFiles = headers.findIndex(function(h) { return h.indexOf("tautan") > -1 || h.indexOf("drive") > -1 || h.indexOf("link") > -1; });
+    var idxNotes = headers.findIndex(function(h) { return h.indexOf("catatan") > -1 || h.indexOf("keterangan") > -1; });
+
+    var matchedRowNum = -1;
+    if (idxId > -1) {
+      for (var r = 1; r < values.length; r++) {
+        var rowId = (values[r][idxId] || "").toString().trim().toUpperCase();
+        if (rowId === targetId) {
+          matchedRowNum = r + 1;
+          break;
+        }
+      }
+    }
+
+    if (matchedRowNum === -1) {
+      if (data.fallbackRecord) {
+        return recordSubmissionToSheet(data.fallbackRecord);
+      }
+      return { status: "not_found", message: "Nomor tiket tidak ditemukan di Google Sheets" };
+    }
+
+    if (idxStatus > -1 && data.status) {
+      sheet.getRange(matchedRowNum, idxStatus + 1).setValue(data.status);
+    }
+
+    if (idxFilesCount > -1 && typeof data.filesCount === "number") {
+      sheet.getRange(matchedRowNum, idxFilesCount + 1).setValue(data.filesCount);
+    }
+
+    if (idxFiles > -1 && data.fileUrls && data.fileUrls.length > 0) {
+      var linksStr = Array.isArray(data.fileUrls) ? data.fileUrls.join("\\n") : data.fileUrls.toString();
+      if (linksStr) {
+        sheet.getRange(matchedRowNum, idxFiles + 1).setValue(linksStr);
+      }
+    }
+
+    if (idxNotes > -1 && (data.statusLabel || data.notes || data.epaiGrade)) {
+      var existingNote = (values[matchedRowNum - 1][idxNotes] || "").toString();
+      var cleanBaseNote = existingNote.replace(/\\n?\\[STATUS TERKINI:[^\\]]*\\]/g, "").trim();
+      var statusParts = [];
+      if (data.statusLabel) statusParts.push(data.statusLabel);
+      if (data.epaiGrade) statusParts.push("Nilai e-PAI: " + data.epaiGrade);
+      if (data.officerName) statusParts.push("Petugas: " + data.officerName);
+      if (data.notes) statusParts.push("Catatan: " + data.notes);
+      var stamp = "[STATUS TERKINI: " + statusParts.join(" | ") + "]";
+      var nextNoteVal = cleanBaseNote ? (cleanBaseNote + "\\n" + stamp) : stamp;
+      sheet.getRange(matchedRowNum, idxNotes + 1).setValue(nextNoteVal);
+    }
+
+    return {
+      status: "success",
+      message: "Status & berkas berhasil diperbarui di Google Sheets",
+      spreadsheetUrl: spreadsheet.getUrl(),
+      rowNumber: matchedRowNum
+    };
+  } catch (err) {
+    return {
+      status: "error",
+      message: "Gagal memperbarui status di sheet: " + err.toString()
     };
   }
 }
@@ -621,6 +755,99 @@ export async function sendSubmissionToGoogleSheetViaScript(
       console.warn('Gagal mencatat ke Google Sheet otomatis:', fallbackErr);
       return { success: false, message: fallbackErr.message || 'Jaringan gagal' };
     }
+  }
+}
+
+function formatStatusLabelForSheet(status: string): string {
+  switch (status) {
+    case 'SUBMITTED': return 'Diajukan / Berkas Masuk';
+    case 'VERIFYING': return 'Sedang Diverifikasi';
+    case 'REVIEW': return 'Proses Telaah / Pengukuran';
+    case 'APPROVED': return 'Disetujui';
+    case 'COMPLETED': return 'Disetujui & Dokumen Diterbitkan';
+    case 'REVISION_NEEDED': return 'Perlu Perbaikan Berkas';
+    case 'REJECTED': return 'Ditolak';
+    default: return status;
+  }
+}
+
+/**
+ * Memperbarui baris status & tautan berkas pada Google Sheets kantor secara otomatis
+ */
+export async function syncSubmissionBackupToGoogleSheet(
+  submission: SubmissionRecord,
+  note?: string
+): Promise<{ success: boolean; message: string }> {
+  try {
+    const scriptUrl = await getGoogleAppsScriptUrl();
+    if (!scriptUrl) {
+      return { success: false, message: 'Webhook Google Drive & Sheet belum dikonfigurasi' };
+    }
+
+    const validFiles = Array.isArray(submission.files) ? submission.files : [];
+    const fileLinks = validFiles
+      .map((f) => {
+        const url = f.googleDriveViewUrl || f.supabaseStorageUrl || f.cloudStorageUrl;
+        return url ? `${f.fileName || 'Berkas'}: ${url}` : '';
+      })
+      .filter(Boolean);
+
+    const lastOfficer =
+      Array.isArray(submission.statusHistory) && submission.statusHistory.length > 0
+        ? submission.statusHistory[submission.statusHistory.length - 1]?.officerName
+        : undefined;
+
+    // Sengaja tidak meletakkan applicantName di root payload agar Apps Script versi lama tidak membuat baris duplikat
+    const payload = {
+      action: 'update_submission_status',
+      id: submission.id,
+      status: submission.status,
+      statusLabel: formatStatusLabelForSheet(submission.status),
+      officerName: lastOfficer || 'Petugas Bimas Islam',
+      epaiGrade: submission.epaiGrade || '',
+      notes: note !== undefined ? note : (submission.officerNotes || ''),
+      filesCount: validFiles.length,
+      fileUrls: fileLinks,
+      updatedAt: new Date().toISOString(),
+      fallbackRecord: {
+        id: submission.id,
+        serviceTitle: submission.serviceTitle,
+        applicantName: submission.applicantName,
+        phone: submission.phone || '',
+        email: submission.email,
+        district: submission.district,
+        address: submission.address || '',
+        institutionName: submission.institutionName,
+        status: submission.status,
+        submittedAt: submission.submittedAt,
+        filesCount: validFiles.length,
+        fileUrls: fileLinks,
+        formData: submission.formData
+      }
+    };
+
+    const bodyString = JSON.stringify(payload);
+    try {
+      const response = await fetch(scriptUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: bodyString
+      });
+      if (response.ok) {
+        return { success: true, message: 'Status berhasil dicadangkan ke Google Sheets' };
+      }
+      return { success: false, message: `HTTP ${response.status}` };
+    } catch {
+      await fetch(scriptUrl, {
+        method: 'POST',
+        mode: 'no-cors',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: bodyString
+      });
+      return { success: true, message: 'Pembaruan status terkirim ke Google Sheets' };
+    }
+  } catch (err: any) {
+    return { success: false, message: err?.message || 'Gagal sinkronisasi ke Google Sheets' };
   }
 }
 

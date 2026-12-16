@@ -138,7 +138,7 @@ export const GoogleDriveIntegrationModal: React.FC<GoogleDriveIntegrationModalPr
               </div>
               <p className="text-slate-600 leading-relaxed">
                 {isConfigured 
-                  ? 'Setiap permohonan baru akan otomatis dicatat ke Google Sheets "DATA_PERMOHONAN_MALABIRI_BIMAS_ISLAM_GOWA" dan berkas dokumen tersimpan rapi di Google Drive pada folder "ARSIP_MALABIRI_BIMAS_ISLAM_GOWA".'
+                  ? 'Setiap permohonan baru, perubahan status petugas (Disetujui/Revisi/Selesai), serta unggahan berkas perbaikan otomatis tercatat dan diperbarui di baris Google Sheets "DATA_PERMOHONAN_MALABIRI_BIMAS_ISLAM_GOWA" tanpa duplikat, dan berkas dokumen tersimpan di Google Drive pada folder "ARSIP_MALABIRI_BIMAS_ISLAM_GOWA".'
                   : 'Ikuti panduan 3 menit di bawah untuk menghubungkan Google Drive & Google Sheets kantor Anda secara gratis (tanpa perlu bayar atau kartu kredit).'}
               </p>
             </div>
@@ -250,7 +250,7 @@ export const GoogleDriveIntegrationModal: React.FC<GoogleDriveIntegrationModalPr
                 </div>
                 <h5 className="font-bold text-xs text-slate-900">Deploy sebagai Web App</h5>
                 <p className="text-[11px] text-slate-600 leading-relaxed">
-                  Klik <strong>Deploy</strong> &gt; <strong>New deployment</strong> (atau <em>Manage deployments &gt; Edit &gt; New version</em> jika update skrip). Atur:
+                  Klik <strong>Deploy</strong> &gt; <strong>New deployment</strong> (jika sudah pernah pasang webhook sebelumnya, pilih <em>Manage deployments &gt; Edit &gt; New version</em> agar sinkronisasi status otomatis aktif). Atur:
                   <br />• Execute as: <strong>Me</strong>
                   <br />• Who has access: <strong>Anyone</strong>
                   <br />Klik Deploy &amp; salin URL Web App ke kotak di atas!
