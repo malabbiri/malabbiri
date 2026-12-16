@@ -2744,9 +2744,15 @@ export async function syncAllDataToSupabase(): Promise<{
   submissionsSynced: number;
   surveysSynced: number;
   failed: number;
+  errorMessage?: string;
 }> {
   if (!isSupabaseConfigured()) {
-    return { submissionsSynced: 0, surveysSynced: 0, failed: cachedSubmissions.length };
+    return {
+      submissionsSynced: 0,
+      surveysSynced: 0,
+      failed: cachedSubmissions.length,
+      errorMessage: 'Konfigurasi Supabase belum aktif.'
+    };
   }
   const result = await upsertSubmissionsBatchToSupabase(cachedSubmissions);
   let surveysSynced = 0;
@@ -2757,7 +2763,8 @@ export async function syncAllDataToSupabase(): Promise<{
   return {
     submissionsSynced: result.synced,
     surveysSynced,
-    failed: result.failed
+    failed: result.failed,
+    errorMessage: result.errorMessage
   };
 }
 

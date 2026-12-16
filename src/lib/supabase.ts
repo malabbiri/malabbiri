@@ -68,7 +68,12 @@ CREATE TABLE IF NOT EXISTS public.surveys (
 
 CREATE INDEX IF NOT EXISTS idx_surveys_created_at ON public.surveys (created_at DESC);
 
--- 3. Aktifkan Row Level Security (RLS) & Kebijakan Akses Publik Terkendali
+-- 3. Berikan Izin Akses Schema & Tabel ke Role Publik Supabase (anon & authenticated)
+GRANT USAGE ON SCHEMA public TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.submissions TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.surveys TO anon, authenticated;
+
+-- 4. Aktifkan Row Level Security (RLS) & Kebijakan Akses Publik Terkendali
 ALTER TABLE public.submissions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.surveys ENABLE ROW LEVEL SECURITY;
 
@@ -92,6 +97,14 @@ CREATE POLICY "malabbiri_surveys_insert"
   ON public.surveys
   FOR INSERT
   TO anon, authenticated
+  WITH CHECK (true);
+
+DROP POLICY IF EXISTS "malabbiri_surveys_update" ON public.surveys;
+CREATE POLICY "malabbiri_surveys_update"
+  ON public.surveys
+  FOR UPDATE
+  TO anon, authenticated
+  USING (true)
   WITH CHECK (true);
 
 -- 4. Aktifkan Supabase Realtime agar data langsung muncul di HP & Laptop Petugas
@@ -560,12 +573,17 @@ export async function testSupabaseConnection(
       };
     }
 
+    const isPermissionErr =
+      dbError?.code === '42501' || (dbError?.message || '').toLowerCase().includes('permission denied');
+
     return {
       success: false,
       dbReady,
       storageReady,
       message: !dbReady
-        ? `Storage bucket '${targetBucket}' siap, namun tabel 'submissions' belum ditemukan (${dbError?.message}). Jalankan Skrip SQL Setup di Supabase.`
+        ? isPermissionErr
+          ? `Storage bucket '${targetBucket}' siap, namun tabel 'submissions' belum memiliki izin akses (permission denied). Salin & jalankan ulang Skrip SQL Setup terbaru di Supabase SQL Editor (bagian GRANT & RLS).`
+          : `Storage bucket '${targetBucket}' siap, namun tabel 'submissions' belum dapat diakses (${dbError?.message}). Jalankan Skrip SQL Setup di Supabase SQL Editor.`
         : `Tabel 'submissions' siap, namun Storage Bucket '${targetBucket}' belum dapat diakses (${storageError?.message}). Pastikan bucket sudah dibuat & bersifat Public.`
     };
   } catch (err: any) {

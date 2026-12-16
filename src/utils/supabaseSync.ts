@@ -189,31 +189,71 @@ export async function upsertSubmissionToSupabase(submission: SubmissionRecord): 
 
 export async function upsertSubmissionsBatchToSupabase(
   list: SubmissionRecord[]
-): Promise<{ synced: number; failed: number }> {
+): Promise<{ synced: number; failed: number; errorMessage?: string }> {
   const client = getSupabaseClient();
   if (!client || !list || list.length === 0) return { synced: 0, failed: 0 };
 
   let synced = 0;
   let failed = 0;
+  let firstErrorMessage: string | undefined;
   const chunkSize = 50;
 
   for (let i = 0; i < list.length; i += chunkSize) {
-    const slice = list.slice(i, i + chunkSize).map(mapSubmissionToSupabaseRow);
+    const rawSlice = list.slice(i, i + chunkSize);
+    const slice = rawSlice.map(mapSubmissionToSupabaseRow);
     try {
       const { error } = await client
         .from('submissions')
         .upsert(slice, { onConflict: 'id' });
       if (error) {
-        failed += slice.length;
+        if (!firstErrorMessage) {
+          firstErrorMessage = error.code ? `[${error.code}] ${error.message}` : error.message;
+        }
+        console.warn('Supabase batch upsert notice:', error.code, error.message);
+
+        // Jika error bukan masalah izin tabel / tabel belum ada, coba kirim satu per satu agar 1 baris bermasalah tidak menggagalkan 49 baris lainnya
+        const isFatalSchemaOrPerm =
+          error.code === '42501' ||
+          error.code === '42P01' ||
+          error.code === 'PGRST205' ||
+          (error.message || '').toLowerCase().includes('permission denied');
+
+        if (isFatalSchemaOrPerm) {
+          failed += slice.length;
+        } else {
+          for (const singleRow of slice) {
+            try {
+              const { error: singleErr } = await client
+                .from('submissions')
+                .upsert(singleRow, { onConflict: 'id' });
+              if (singleErr) {
+                failed += 1;
+                if (!firstErrorMessage) {
+                  firstErrorMessage = singleErr.code ? `[${singleErr.code}] ${singleErr.message}` : singleErr.message;
+                }
+              } else {
+                synced += 1;
+              }
+            } catch (singleEx: any) {
+              failed += 1;
+              if (!firstErrorMessage && singleEx?.message) {
+                firstErrorMessage = singleEx.message;
+              }
+            }
+          }
+        }
       } else {
         synced += slice.length;
       }
-    } catch {
+    } catch (err: any) {
+      if (!firstErrorMessage && err?.message) {
+        firstErrorMessage = err.message;
+      }
       failed += slice.length;
     }
   }
 
-  return { synced, failed };
+  return { synced, failed, errorMessage: firstErrorMessage };
 }
 
 export async function fetchSubmissionsFromSupabase(): Promise<SubmissionRecord[]> {

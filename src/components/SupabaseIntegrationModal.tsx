@@ -152,9 +152,18 @@ export const SupabaseIntegrationModal: React.FC<SupabaseIntegrationModalProps> =
     setIsMigrating(true);
     try {
       const res = await syncAllDataToSupabase();
+      const baseMsg = `Sinkronisasi selesai: ${res.submissionsSynced} permohonan & ${res.surveysSynced} survei IKM berhasil dikirim ke Supabase${res.failed > 0 ? ` (${res.failed} gagal)` : ''}.`;
+      const isPermErr =
+        res.errorMessage &&
+        (res.errorMessage.includes('42501') || res.errorMessage.toLowerCase().includes('permission denied'));
+      const detailHint = res.errorMessage
+        ? isPermErr
+          ? ` Penyebab: ${res.errorMessage}. Silakan salin & jalankan ulang Skrip SQL di bawah pada Supabase SQL Editor untuk memberikan izin GRANT tabel.`
+          : ` Penyebab: ${res.errorMessage}`
+        : '';
       setMigrateNotice({
         success: res.failed === 0,
-        message: `Sinkronisasi selesai: ${res.submissionsSynced} permohonan & ${res.surveysSynced} survei IKM berhasil dikirim ke Supabase${res.failed > 0 ? ` (${res.failed} gagal)` : ''}.`
+        message: baseMsg + detailHint
       });
       if (onSyncSuccess) onSyncSuccess();
     } catch (err: any) {
@@ -361,14 +370,18 @@ export const SupabaseIntegrationModal: React.FC<SupabaseIntegrationModalProps> =
 
             {migrateNotice && (
               <div
-                className={`p-3 rounded-lg text-xs flex items-center gap-2 border ${
+                className={`p-3 rounded-lg text-xs flex items-start gap-2 border ${
                   migrateNotice.success
                     ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
                     : 'bg-amber-50 text-amber-900 border-amber-200'
                 }`}
               >
-                <CheckCircle2 className="w-4 h-4 text-emerald-700 flex-shrink-0" />
-                <span className="font-medium">{migrateNotice.message}</span>
+                {migrateNotice.success ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-700 flex-shrink-0 mt-0.5" />
+                ) : (
+                  <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0 mt-0.5" />
+                )}
+                <span className="font-medium leading-relaxed">{migrateNotice.message}</span>
               </div>
             )}
 
