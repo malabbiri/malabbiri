@@ -51,7 +51,8 @@ import {
   ShieldAlert,
   Bell,
   Copy,
-  CalendarX2
+  CalendarX2,
+  Loader2
 } from 'lucide-react';
 import { SubmissionRecord, ApplicationStatus, EpaiGrade, GOWA_DISTRICTS, OfficerSession, UploadedFileInfo, OfficerAccount } from '../types';
 import { 
@@ -84,7 +85,12 @@ import {
   getSubmissionFingerprint,
   extractDriveFileIdFromUrl
 } from '../utils/storage';
-import { generateStatusUpdateWAMessage, openWhatsAppChat } from '../utils/whatsapp';
+import {
+  generateStatusUpdateWAMessage,
+  openWhatsAppChat,
+  createWhatsAppUrl,
+  isValidWhatsAppPhone
+} from '../utils/whatsapp';
 import { SERVICES_LIST } from '../data/services';
 import { downloadFile, downloadAllFilesBatch, getStoredOfficers, saveOfficerAccount, deleteOfficerAccount, getDefaultAdminAccount } from '../utils/fileHelper';
 import { 
@@ -190,6 +196,9 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
   const [epaiGrade, setEpaiGrade] = useState<string>('');
   const [isSaving, setIsSaving] = useState(false);
   const [saveSuccessNotice, setSaveSuccessNotice] = useState(false);
+  const [saveErrorNotice, setSaveErrorNotice] = useState('');
+  const [lastWaUrl, setLastWaUrl] = useState('');
+  const [waNotice, setWaNotice] = useState('');
 
   const isEpaiSubmission = (sub?: SubmissionRecord | null) => {
     if (!sub) return false;
@@ -642,6 +651,27 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
     }
   };
 
+  const resolveBestWhatsAppPhone = (sub?: SubmissionRecord | null): string => {
+    if (!sub) return '';
+    const candidates = [
+      sub.phone,
+      sub.formData?.phone,
+      sub.formData?.['No WhatsApp Aktif'],
+      sub.formData?.['No. WhatsApp / HP'],
+      sub.formData?.['Nomor HP / WA'],
+      sub.formData?.['No. HP / WhatsApp'],
+      sub.formData?.whatsapp,
+      sub.formData?.noHp,
+      sub.formData?.hp
+    ];
+    for (const cand of candidates) {
+      if (typeof cand === 'string' && !isTimestampOrDateString(cand) && isValidWhatsAppPhone(cand)) {
+        return cand.trim();
+      }
+    }
+    return '';
+  };
+
   const openVerificationModal = (sub: SubmissionRecord) => {
     const repaired = repairSubmissionFields(sub);
     const validFiles = (Array.isArray(repaired.files) ? repaired.files : []).filter(isPureUploadedFile);
@@ -655,10 +685,46 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
     setOfficerNote('');
     setEpaiGrade(finalizedSub.epaiGrade || '');
     setSaveSuccessNotice(false);
+    setSaveErrorNotice('');
+    setLastWaUrl('');
+    setWaNotice('');
   };
 
   const handleStatusUpdateSubmit = async (sendWA: boolean = false) => {
     if (!selectedSubmission) return;
+
+    const effectiveStatus: ApplicationStatus =
+      selectedSubmission.status !== 'SUBMITTED' && newStatus === 'SUBMITTED'
+        ? selectedSubmission.status
+        : newStatus;
+
+    const gradeToUse = isEpaiSubmission(selectedSubmission) ? (epaiGrade || undefined) : undefined;
+    const targetPhone = resolveBestWhatsAppPhone(selectedSubmission);
+    let generatedWaUrl = '';
+
+    setSaveSuccessNotice(false);
+    setSaveErrorNotice('');
+    setWaNotice('');
+
+    if (sendWA) {
+      const msg = generateStatusUpdateWAMessage(
+        selectedSubmission,
+        effectiveStatus,
+        officerNote,
+        gradeToUse
+      );
+      if (targetPhone) {
+        generatedWaUrl = createWhatsAppUrl(targetPhone, msg);
+        setLastWaUrl(generatedWaUrl);
+        // Buka WhatsApp SECARA SINKRON sebelum proses async agar tidak diblokir popup blocker browser
+        openWhatsAppChat(targetPhone, msg);
+      } else {
+        setLastWaUrl('');
+        setWaNotice('Nomor HP/WA pemohon belum terisi atau tidak valid. Silakan klik "Koreksi Data Pemohon" di atas untuk melengkapi nomor WA terlebih dahulu.');
+      }
+    } else {
+      setLastWaUrl('');
+    }
 
     setIsSaving(true);
     try {
@@ -667,25 +733,38 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
         newStatus,
         officerNote,
         officerName,
-        isEpaiSubmission(selectedSubmission) ? (epaiGrade || undefined) : undefined
+        gradeToUse,
+        selectedSubmission
       );
 
-      setSaveSuccessNotice(true);
-      onRefreshSubmissions();
+      if (!updated) {
+        setSaveErrorNotice('Gagal memperbarui status dokumen. Silakan segarkan halaman dan coba lagi.');
+        return;
+      }
 
-      if (updated) {
-        setSelectedSubmission(updated);
-        setNewStatus(updated.status);
-        if (sendWA) {
-          const msg = generateStatusUpdateWAMessage(
+      setSaveSuccessNotice(true);
+      setRawDbSubmissions(getStoredRawDbSubmissions());
+      onRefreshSubmissions();
+      setSelectedSubmission(updated);
+      setNewStatus(updated.status);
+
+      if (sendWA && !generatedWaUrl) {
+        const updatedPhone = resolveBestWhatsAppPhone(updated);
+        if (updatedPhone) {
+          const updatedMsg = generateStatusUpdateWAMessage(
             updated,
             updated.status,
             officerNote,
             isEpaiSubmission(updated) ? (epaiGrade || undefined) : undefined
           );
-          openWhatsAppChat(updated.phone || '', msg);
+          const url = createWhatsAppUrl(updatedPhone, updatedMsg);
+          setLastWaUrl(url);
+          setWaNotice('');
         }
       }
+    } catch (err) {
+      console.error('Gagal menyimpan status permohonan:', err);
+      setSaveErrorNotice('Terjadi kendala saat menyimpan status permohonan. Coba lagi sebentar.');
     } finally {
       setIsSaving(false);
     }
@@ -2052,9 +2131,36 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
             {/* Modal Body */}
             <div className="p-6 max-h-[75vh] overflow-y-auto space-y-5 text-xs bg-slate-50 text-slate-800">
               {saveSuccessNotice && (
-                <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 flex items-center gap-2 animate-in fade-in">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-700 flex-shrink-0" />
-                  <span className="font-semibold">Status dokumen berhasil diperbarui di sistem MALA'BIRI!</span>
+                <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 flex flex-wrap items-center justify-between gap-2 animate-in fade-in">
+                  <div className="flex items-center gap-2">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 flex-shrink-0" />
+                    <span className="font-semibold">Status dokumen berhasil diperbarui di sistem MALA'BIRI!</span>
+                  </div>
+                  {lastWaUrl && (
+                    <a
+                      href={lastWaUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs shadow-xs transition-colors"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5 fill-current" />
+                      <span>Buka WhatsApp Pemohon</span>
+                    </a>
+                  )}
+                </div>
+              )}
+
+              {saveErrorNotice && (
+                <div className="p-3.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-rose-700 flex-shrink-0" />
+                  <span className="font-semibold">{saveErrorNotice}</span>
+                </div>
+              )}
+
+              {waNotice && (
+                <div className="p-3.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 text-amber-700 flex-shrink-0" />
+                  <span className="font-semibold">{waNotice}</span>
                 </div>
               )}
 
@@ -2445,6 +2551,42 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
                   </p>
                 </div>
 
+                {/* Umpan balik instan tepat di atas tombol aksi agar langsung terlihat tanpa scroll */}
+                {saveSuccessNotice && (
+                  <div className="p-3 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-700 flex-shrink-0" />
+                      <span className="font-semibold text-xs">Status tersimpan!</span>
+                    </div>
+                    {lastWaUrl && (
+                      <a
+                        href={lastWaUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs shadow-xs transition-colors"
+                      >
+                        <MessageCircle className="w-3.5 h-3.5 fill-current" />
+                        <span>Buka WhatsApp Pemohon</span>
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )}
+                  </div>
+                )}
+
+                {saveErrorNotice && (
+                  <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-rose-800 flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 text-rose-700 flex-shrink-0" />
+                    <span className="font-semibold text-xs">{saveErrorNotice}</span>
+                  </div>
+                )}
+
+                {waNotice && (
+                  <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 flex items-center gap-2">
+                    <AlertCircle className="w-4 h-4 text-amber-700 flex-shrink-0" />
+                    <span className="font-semibold text-xs">{waNotice}</span>
+                  </div>
+                )}
+
                 {/* Actions */}
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
                   <div className="flex items-center gap-2">
@@ -2479,19 +2621,24 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
                       type="button"
                       disabled={isSaving}
                       onClick={() => handleStatusUpdateSubmit(false)}
-                      className="px-4 py-2 rounded-lg bg-white hover:bg-slate-100 text-slate-700 font-bold text-xs flex items-center gap-1.5 border border-slate-200 cursor-pointer shadow-xs transition-colors"
+                      className="px-4 py-2 rounded-lg bg-white hover:bg-slate-100 text-slate-700 font-bold text-xs flex items-center gap-1.5 border border-slate-200 cursor-pointer shadow-xs transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                     >
-                      <span>Simpan Status</span>
+                      {isSaving && <Loader2 className="w-3.5 h-3.5 animate-spin text-slate-600" />}
+                      <span>{isSaving ? 'Menyimpan...' : 'Simpan Status'}</span>
                     </button>
 
                     <button
                       type="button"
                       disabled={isSaving}
                       onClick={() => handleStatusUpdateSubmit(true)}
-                      className="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs flex items-center gap-2 shadow-xs transition-colors cursor-pointer"
+                      className="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-bold text-xs flex items-center gap-2 shadow-xs transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed"
                     >
-                      <MessageCircle className="w-3.5 h-3.5 fill-current" />
-                      <span>Simpan & Kirim WA Pemohon</span>
+                      {isSaving ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <MessageCircle className="w-3.5 h-3.5 fill-current" />
+                      )}
+                      <span>{isSaving ? 'Menyimpan & Membuka WA...' : 'Simpan & Kirim WA Pemohon'}</span>
                     </button>
                   </div>
                 </div>

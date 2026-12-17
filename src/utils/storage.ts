@@ -2015,10 +2015,16 @@ export async function updateSubmissionStatus(
   newStatus: ApplicationStatus,
   note: string,
   officerName: string,
-  epaiGrade?: string
+  epaiGrade?: string,
+  fallbackRecord?: SubmissionRecord
 ): Promise<SubmissionRecord | null> {
-  const index = cachedSubmissions.findIndex((item) => item.id.toUpperCase() === id.toUpperCase());
-  if (index === -1) return null;
+  let index = cachedSubmissions.findIndex((item) => item.id.toUpperCase() === id.toUpperCase());
+  if (index === -1) {
+    if (!fallbackRecord) return null;
+    const repairedFallback = enforceSubmissionStatusIntegrity(repairSubmissionFields(fallbackRecord));
+    cachedSubmissions = [repairedFallback, ...cachedSubmissions];
+    index = 0;
+  }
 
   const current = enforceSubmissionStatusIntegrity(cachedSubmissions[index]);
 
@@ -2073,11 +2079,11 @@ export async function updateSubmissionStatus(
     }
   }
 
-  // 2. Pastikan konfigurasi Supabase siap & simpan ke Supabase, Firestore, serta Cloud Status Lock secara serentak
+  // 2. Jalankan sinkronisasi cloud & status lock tanpa membuat tombol petugas macet lama
   if (!isSupabaseConfigured()) {
     await Promise.race([
       loadSupabaseConfigFromCloud(),
-      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000))
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 1200))
     ]).catch(() => null);
   }
 
@@ -2086,38 +2092,45 @@ export async function updateSubmissionStatus(
   const raceTimeout = <T,>(promise: Promise<T>, ms: number, fallback: T): Promise<T> =>
     Promise.race([promise, new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms))]);
 
-  const [supabaseRes, firestoreRes] = await Promise.all([
-    supabaseEnabled
-      ? raceTimeout(upsertSubmissionToSupabase(updatedRecord).catch(() => false), 8000, false)
-      : Promise.resolve(false),
-    raceTimeout(
-      setDoc(doc(db, 'submissions', targetId), safeData, { merge: true })
-        .then(() => 'ok' as const)
-        .catch((err) => {
-          console.error('Failed to update submission in Firestore:', err);
-          try {
-            handleFirestoreError(err, OperationType.UPDATE, `submissions/${targetId}`);
-          } catch {
-            // error logged
-          }
-          return 'error' as const;
-        }),
-      8000,
-      'timeout' as const
-    ),
-    persistStatusLocksToCloud(newLocks)
-  ]);
+  const supabaseFullPromise = supabaseEnabled
+    ? upsertSubmissionToSupabase(updatedRecord).catch(() => false)
+    : Promise.resolve(false);
 
-  if (supabaseEnabled && !supabaseRes) {
-    // Coba ulang di latar belakang; pertahankan pending sync bila gagal agar tidak tertimpa Supabase lama
-    upsertSubmissionToSupabase(updatedRecord)
-      .then((ok) => {
-        if (ok && firestoreRes === 'ok') clearPendingLocalSyncIds([targetId]);
-      })
-      .catch(() => {});
-  } else if (firestoreRes === 'ok' && (!supabaseEnabled || supabaseRes)) {
-    clearPendingLocalSyncIds([targetId]);
-  }
+  const firestoreFullPromise = setDoc(doc(db, 'submissions', targetId), safeData, { merge: true })
+    .then(() => 'ok' as const)
+    .catch((err) => {
+      console.error('Failed to update submission in Firestore:', err);
+      try {
+        handleFirestoreError(err, OperationType.UPDATE, `submissions/${targetId}`);
+      } catch {
+        // error logged
+      }
+      return 'error' as const;
+    });
+
+  // Cloud status lock tetap dijalankan di latar belakang karena lock lokal sudah aktif
+  persistStatusLocksToCloud(newLocks).catch(() => {});
+
+  // Selesaikan pending sync di latar belakang bila cloud butuh waktu lebih lama dari batas tunggu UI
+  Promise.all([supabaseFullPromise, firestoreFullPromise])
+    .then(([sbOk, fsRes]) => {
+      if (fsRes === 'ok' && (!supabaseEnabled || sbOk)) {
+        clearPendingLocalSyncIds([targetId]);
+      } else if (supabaseEnabled && !sbOk) {
+        upsertSubmissionToSupabase(updatedRecord)
+          .then((retryOk) => {
+            if (retryOk && fsRes === 'ok') clearPendingLocalSyncIds([targetId]);
+          })
+          .catch(() => {});
+      }
+    })
+    .catch(() => {});
+
+  // Tunggu maksimal 2.5 detik untuk respons cepat UI sebelum melanjutkan
+  await Promise.all([
+    raceTimeout(supabaseFullPromise, 2500, false),
+    raceTimeout(firestoreFullPromise, 2500, 'timeout' as const)
+  ]);
 
   // Backup perubahan status, nilai EPAI, & catatan petugas ke Google Sheets kantor secara otomatis
   syncSubmissionBackupToGoogleSheet(updatedRecord, note).catch(() => {});

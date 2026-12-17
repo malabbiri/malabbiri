@@ -2,8 +2,18 @@ import { SubmissionRecord, ApplicationStatus } from '../types';
 import { APP_INFO } from '../data/services';
 import { formatIndoDate } from './date';
 
+export function isValidWhatsAppPhone(phone?: string): boolean {
+  if (!phone) return false;
+  const trimmed = phone.trim();
+  if (!trimmed || trimmed === '-' || trimmed.toLowerCase() === 'tidak ada') return false;
+  if (/^\d{4}-\d{2}-\d{2}T/.test(trimmed)) return false;
+  const digits = trimmed.replace(/[^0-9]/g, '');
+  return digits.length >= 8 && digits.length <= 15;
+}
+
 export function normalizePhoneNumber(phone: string): string {
   let cleaned = phone.replace(/[^0-9]/g, '');
+  if (!cleaned) return '';
   if (cleaned.startsWith('0')) {
     cleaned = '62' + cleaned.slice(1);
   } else if (!cleaned.startsWith('62')) {
@@ -14,6 +24,7 @@ export function normalizePhoneNumber(phone: string): string {
 
 export function createWhatsAppUrl(phone: string, message: string): string {
   const normalizedPhone = normalizePhoneNumber(phone);
+  if (!normalizedPhone) return '';
   const encodedText = encodeURIComponent(message);
   return `https://wa.me/${normalizedPhone}?text=${encodedText}`;
 }
@@ -108,9 +119,12 @@ Terima kasih atas kerja samanya.
 _Wassalamu'alaikum Wr. Wb._`;
 }
 
-export function openWhatsAppChat(phone: string, message: string): void {
+export function openWhatsAppChat(phone: string, message: string): boolean {
+  if (!isValidWhatsAppPhone(phone)) return false;
   const url = createWhatsAppUrl(phone, message);
+  if (!url) return false;
   window.open(url, '_blank', 'noopener,noreferrer');
+  return true;
 }
 
 export function openHotlineWhatsApp(inquiryContext?: string): void {
