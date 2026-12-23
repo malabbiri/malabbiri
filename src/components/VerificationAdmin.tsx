@@ -1372,7 +1372,7 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
               onChange={(e) => setFilterService(e.target.value)}
               className="w-full px-3 py-2 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-600 focus:bg-white font-medium truncate"
             >
-              <option value="ALL">Semua 9 Layanan</option>
+              <option value="ALL">Semua {SERVICES_LIST.length} Layanan</option>
               {SERVICES_LIST.map(svc => (
                 <option key={svc.id} value={svc.id.toString()}>
                   Layanan #{svc.id}: {svc.shortTitle}

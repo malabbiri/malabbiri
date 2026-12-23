@@ -145,14 +145,14 @@ export const StatisticsView: React.FC<StatisticsViewProps> = ({
           <div className="flex items-center justify-between pb-3 border-b border-slate-100">
             <div>
               <h3 className="text-base font-bold text-slate-900">
-                Sebaran Permohonan Berdasarkan 9 Layanan
+                Sebaran Permohonan Berdasarkan {SERVICES_LIST.length} Layanan
               </h3>
               <p className="text-xs text-slate-500">
                 Aktivitas penggunaan masing-masing layanan Seksi Bimas Islam
               </p>
             </div>
             <span className="text-xs font-mono font-bold text-emerald-800 bg-emerald-50 px-2.5 py-1 rounded-md border border-emerald-200">
-              9 Layanan
+              {SERVICES_LIST.length} Layanan
             </span>
           </div>
 

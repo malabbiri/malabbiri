@@ -13,6 +13,7 @@ import {
   Lock
 } from 'lucide-react';
 import { openHotlineWhatsApp } from '../utils/whatsapp';
+import { SERVICES_LIST } from '../data/services';
 import { SubmissionRecord } from '../types';
 
 interface HeroBannerProps {
@@ -166,7 +167,7 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
                 </h1>
 
                 <p className="text-slate-600 text-xs sm:text-sm leading-relaxed">
-                  Seksi Bimbingan Masyarakat Islam Kantor Kementerian Agama Kabupaten Gowa memfasilitasi pengurusan izin operasional, surat keterangan, kalibrasi arah kiblat, dan permohonan persuratan secara daring, terukur, dan transparan.
+                  Seksi Bimbingan Masyarakat Islam Kantor Kementerian Agama Kabupaten Gowa memfasilitasi pengurusan rekomendasi pendirian masjid, rekomendasi BP4, laporan berkala KUA, dan laporan penyuluh agama Islam (e-PAI) secara daring, terukur, dan transparan.
                 </p>
 
                 {/* Actions */}
@@ -176,7 +177,7 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
                     className="px-5 py-2.5 rounded-lg font-bold text-xs uppercase tracking-wider text-white bg-emerald-700 hover:bg-emerald-800 transition-colors shadow-sm cursor-pointer flex items-center gap-2"
                   >
                     <Zap className="w-3.5 h-3.5 fill-current text-white" />
-                    <span>Pilih 9 Layanan</span>
+                    <span>Pilih {SERVICES_LIST.length} Layanan</span>
                   </button>
 
                   <button
@@ -193,7 +194,7 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
             {/* Quick KPI Bar */}
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div className="bg-white border border-slate-200 rounded-xl p-3 text-center shadow-sm">
-                <div className="text-xl font-black text-slate-900">9</div>
+                <div className="text-xl font-black text-slate-900">{SERVICES_LIST.length}</div>
                 <div className="text-[10px] text-slate-500 font-semibold uppercase">Jenis Layanan</div>
               </div>
 
