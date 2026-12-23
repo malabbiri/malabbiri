@@ -18,7 +18,7 @@ import {
   Database
 } from 'lucide-react';
 import { SubmissionRecord, GOWA_DISTRICTS, UploadedFileInfo } from '../types';
-import { SERVICES_LIST } from '../data/services';
+import { SERVICES_LIST, ALL_SERVICES_LIST } from '../data/services';
 import { parseCSV, convertRowsToSubmissions } from '../utils/csvImporter';
 import { 
   getGoogleAppsScriptUrl, 
@@ -60,7 +60,7 @@ export const GoogleDriveSyncImportModal: React.FC<GoogleDriveSyncImportModalProp
   // Tab 3: Manual Intake from Drive
   const [manualName, setManualName] = useState('');
   const [manualPhone, setManualPhone] = useState('');
-  const [manualServiceId, setManualServiceId] = useState<number>(1);
+  const [manualServiceId, setManualServiceId] = useState<number>(SERVICES_LIST[0].id);
   const [manualDistrict, setManualDistrict] = useState<string>('Somba Opu');
   const [manualDriveUrl, setManualDriveUrl] = useState('');
   const [manualNotes, setManualNotes] = useState('');
@@ -109,7 +109,7 @@ export const GoogleDriveSyncImportModal: React.FC<GoogleDriveSyncImportModalProp
         // Convert sheet data rows into SubmissionRecord
         const formatted: SubmissionRecord[] = res.data.map((item: any) => {
           const files: UploadedFileInfo[] = extractAllDriveFilesFromSubmission(item).filter(isPureUploadedFile);
-          const serviceObj = SERVICES_LIST.find(s => s.title.toLowerCase() === (item.serviceTitle || '').toLowerCase()) || SERVICES_LIST[0];
+          const serviceObj = ALL_SERVICES_LIST.find(s => s.title.toLowerCase() === (item.serviceTitle || '').toLowerCase()) || SERVICES_LIST[0];
 
           return repairSubmissionFields({
             id: item.id && item.id.length >= 6 ? item.id : generateSubmissionId(),

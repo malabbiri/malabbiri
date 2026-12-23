@@ -91,7 +91,7 @@ import {
   createWhatsAppUrl,
   isValidWhatsAppPhone
 } from '../utils/whatsapp';
-import { SERVICES_LIST } from '../data/services';
+import { SERVICES_LIST, ALL_SERVICES_LIST } from '../data/services';
 import { downloadFile, downloadAllFilesBatch, getStoredOfficers, saveOfficerAccount, deleteOfficerAccount, getDefaultAdminAccount } from '../utils/fileHelper';
 import { 
   getGoogleAppsScriptUrl, 
@@ -271,7 +271,7 @@ export const VerificationAdmin: React.FC<VerificationAdminProps> = ({
           if (res.success && Array.isArray(res.data) && res.data.length > 0) {
             const formatted: SubmissionRecord[] = res.data.map((item: any) => {
               const files: UploadedFileInfo[] = extractAllDriveFilesFromSubmission(item).filter(isPureUploadedFile);
-              const serviceObj = SERVICES_LIST.find(s => s.title.toLowerCase() === (item.serviceTitle || '').toLowerCase()) || SERVICES_LIST[0];
+              const serviceObj = ALL_SERVICES_LIST.find(s => s.title.toLowerCase() === (item.serviceTitle || '').toLowerCase()) || SERVICES_LIST[0];
 
               return repairSubmissionFields({
                 id: item.id && item.id.length >= 6

@@ -1,5 +1,5 @@
 import { SubmissionRecord, ApplicationStatus, UploadedFileInfo } from '../types';
-import { SERVICES_LIST } from '../data/services';
+import { ALL_SERVICES_LIST } from '../data/services';
 import { generateStableSheetSubmissionId, isPureUploadedFile } from './storage';
 import { resolveAutoKuaName, cleanAndTidyNotes } from './notesHelper';
 
@@ -66,13 +66,14 @@ export function parseCSV(text: string): string[][] {
  * Matches a service title or keyword to one of the 9 official Bimas Islam services
  */
 export function matchService(rawTitle: string): { id: number; title: string } {
+  const defaultSvc = ALL_SERVICES_LIST.find(s => s.id === 5) || ALL_SERVICES_LIST[0];
   if (!rawTitle) {
-    return { id: 1, title: SERVICES_LIST[0].title };
+    return { id: defaultSvc.id, title: defaultSvc.title };
   }
 
   const lower = rawTitle.toLowerCase().trim();
   
-  for (const s of SERVICES_LIST) {
+  for (const s of ALL_SERVICES_LIST) {
     if (lower === s.title.toLowerCase()) {
       return { id: s.id, title: s.title };
     }
@@ -80,34 +81,34 @@ export function matchService(rawTitle: string): { id: number; title: string } {
 
   // Keyword matching
   if (lower.includes('masjid') || lower.includes('mushalla') || lower.includes('tipologi') || lower.includes('id masjid')) {
-    return { id: 1, title: SERVICES_LIST[0].title };
+    return { id: 1, title: ALL_SERVICES_LIST[0].title };
   }
   if (lower.includes('arah kiblat') || lower.includes('kiblat') || lower.includes('kalibrasi')) {
-    return { id: 2, title: SERVICES_LIST[1].title };
+    return { id: 2, title: ALL_SERVICES_LIST[1].title };
   }
   if (lower.includes('wakaf') || lower.includes('aiw') || lower.includes('nazhir') || lower.includes('tanah')) {
-    return { id: 3, title: SERVICES_LIST[2].title };
+    return { id: 3, title: ALL_SERVICES_LIST[2].title };
   }
   if (lower.includes('rekomendasi') || lower.includes('bantuan') || lower.includes('proposal') || lower.includes('hibah')) {
-    return { id: 4, title: SERVICES_LIST[3].title };
+    return { id: 4, title: ALL_SERVICES_LIST[3].title };
   }
   if (lower.includes('konsultasi') || lower.includes('keluarga') || lower.includes('bp4') || lower.includes('mediasi')) {
-    return { id: 5, title: SERVICES_LIST[4].title };
+    return { id: 5, title: ALL_SERVICES_LIST[4].title };
   }
   if (lower.includes('rohaniawan') || lower.includes('sumpah') || lower.includes('pelantikan')) {
-    return { id: 6, title: SERVICES_LIST[5].title };
+    return { id: 6, title: ALL_SERVICES_LIST[5].title };
   }
   if (lower.includes('penyelenggara zakat') || lower.includes('paz') || lower.includes('laz') || lower.includes('amil')) {
-    return { id: 7, title: SERVICES_LIST[6].title };
+    return { id: 7, title: ALL_SERVICES_LIST[6].title };
   }
   if (lower.includes('duplikat') || lower.includes('buku nikah') || lower.includes('legalisir')) {
-    return { id: 8, title: SERVICES_LIST[7].title };
+    return { id: 8, title: ALL_SERVICES_LIST[7].title };
   }
   if (lower.includes('laporan') || lower.includes('penyuluh') || lower.includes('epai') || lower.includes('e-pai') || lower.includes('kinerja')) {
-    return { id: 9, title: SERVICES_LIST[8].title };
+    return { id: 9, title: ALL_SERVICES_LIST[8].title };
   }
 
-  return { id: 1, title: rawTitle || SERVICES_LIST[0].title };
+  return { id: defaultSvc.id, title: rawTitle || defaultSvc.title };
 }
 
 /**

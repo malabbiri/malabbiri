@@ -1,11 +1,6 @@
 import React, { useState } from 'react';
 import { 
-  BookOpenCheck, 
-  Building2, 
-  HandCoins, 
-  Compass, 
   Landmark, 
-  UserCheck, 
   HeartHandshake, 
   FileSpreadsheet, 
   GraduationCap, 
@@ -29,47 +24,12 @@ interface ServiceTheme {
 }
 
 const SERVICE_THEMES: Record<string, ServiceTheme> = {
-  'SKT-MT': {
-    bg: 'bg-rose-50/90 hover:bg-rose-100/90',
-    border: 'border border-rose-100/80',
-    text: 'text-rose-600',
-    icon: <BookOpenCheck className="w-7 h-7 sm:w-8 sm:h-8 stroke-[1.75]" />,
-    shortLabel: 'SKT Majelis Taklim'
-  },
-  'SKT-MASJID': {
-    bg: 'bg-amber-50/90 hover:bg-amber-100/90',
-    border: 'border border-amber-100/80',
-    text: 'text-amber-600',
-    icon: <Building2 className="w-7 h-7 sm:w-8 sm:h-8 stroke-[1.75]" />,
-    shortLabel: 'SKT Masjid & Mushalla'
-  },
-  'REK-BOM': {
-    bg: 'bg-emerald-50/90 hover:bg-emerald-100/90',
-    border: 'border border-emerald-100/80',
-    text: 'text-emerald-600',
-    icon: <HandCoins className="w-7 h-7 sm:w-8 sm:h-8 stroke-[1.75]" />,
-    shortLabel: 'Bantuan Operasional'
-  },
-  'KBLT-MASJID': {
-    bg: 'bg-purple-50/90 hover:bg-purple-100/90',
-    border: 'border border-purple-100/80',
-    text: 'text-purple-600',
-    icon: <Compass className="w-7 h-7 sm:w-8 sm:h-8 stroke-[1.75]" />,
-    shortLabel: 'Arah Kiblat'
-  },
   'PENDIRIAN-MASJID': {
     bg: 'bg-pink-50/90 hover:bg-pink-100/90',
     border: 'border border-pink-100/80',
     text: 'text-pink-600',
     icon: <Landmark className="w-7 h-7 sm:w-8 sm:h-8 stroke-[1.75]" />,
     shortLabel: 'Pendirian Masjid'
-  },
-  'ROHANIAWAN': {
-    bg: 'bg-orange-50/90 hover:bg-orange-100/90',
-    border: 'border border-orange-100/80',
-    text: 'text-orange-600',
-    icon: <UserCheck className="w-7 h-7 sm:w-8 sm:h-8 stroke-[1.75]" />,
-    shortLabel: 'Petugas Rohaniawan'
   },
   'BP4': {
     bg: 'bg-sky-50/90 hover:bg-sky-100/90',
@@ -158,7 +118,7 @@ export const ServiceCatalog: React.FC<ServiceCatalogProps> = ({ onSelectService 
               bg: 'bg-emerald-50/90 hover:bg-emerald-100/90',
               border: 'border border-emerald-100/80',
               text: 'text-emerald-600',
-              icon: <BookOpenCheck className="w-7 h-7 sm:w-8 sm:h-8 stroke-[1.75]" />,
+              icon: <LayoutGrid className="w-7 h-7 sm:w-8 sm:h-8 stroke-[1.75]" />,
               shortLabel: service.shortTitle || service.title
             };
 

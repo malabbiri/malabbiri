@@ -1,6 +1,6 @@
 import { ServiceDefinition, GOWA_DISTRICTS } from '../types';
 
-export const SERVICES_LIST: ServiceDefinition[] = [
+export const ALL_SERVICES_LIST: ServiceDefinition[] = [
   {
     id: 1,
     code: 'SKT-MT',
@@ -274,6 +274,12 @@ export const SERVICES_LIST: ServiceDefinition[] = [
     ]
   }
 ];
+
+export const ACTIVE_SERVICE_IDS: number[] = [5, 7, 8, 9];
+
+export const SERVICES_LIST: ServiceDefinition[] = ALL_SERVICES_LIST.filter(service =>
+  ACTIVE_SERVICE_IDS.includes(service.id)
+);
 
 export const APP_INFO = {
   name: "MALA'BIRI",
