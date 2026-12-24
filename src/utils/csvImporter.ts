@@ -104,6 +104,10 @@ export function matchService(rawTitle: string): { id: number; title: string } {
   if (lower.includes('duplikat') || lower.includes('buku nikah') || lower.includes('legalisir')) {
     return { id: 8, title: ALL_SERVICES_LIST[7].title };
   }
+  if (lower.includes('ews') || lower.includes('early warning')) {
+    const ewsSvc = ALL_SERVICES_LIST.find(s => s.id === 10);
+    if (ewsSvc) return { id: ewsSvc.id, title: ewsSvc.title };
+  }
   if (lower.includes('laporan') || lower.includes('penyuluh') || lower.includes('epai') || lower.includes('e-pai') || lower.includes('kinerja')) {
     return { id: 9, title: ALL_SERVICES_LIST[8].title };
   }

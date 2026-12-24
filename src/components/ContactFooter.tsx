@@ -43,7 +43,7 @@ export const ContactFooter: React.FC = () => {
             </div>
 
             <p className="text-xs text-slate-600 leading-relaxed">
-              Manajemen Layanan Bimas Islam yang Responsif. Pelayanan publik digital terpadu untuk Rekomendasi Pendirian Masjid, Rekomendasi BP4, Laporan KUA, dan Laporan Penyuluh Agama Islam (e-PAI) se-Kabupaten Gowa.
+              Manajemen Layanan Bimas Islam yang Responsif. Pelayanan publik digital terpadu untuk Rekomendasi Pendirian Masjid, Rekomendasi BP4, Laporan KUA, Laporan EWS (Early Warning System) KUA, dan Laporan Penyuluh Agama Islam (e-PAI) se-Kabupaten Gowa.
             </p>
 
             <div className="pt-1">

@@ -272,14 +272,80 @@ export const ALL_SERVICES_LIST: ServiceDefinition[] = [
         helperText: 'Upload berkas lengkap Laporan Bulanan (e-PAI) beserta dokumentasi kegiatan penyuluhan. Maks 15 MB.'
       }
     ]
+  },
+  {
+    id: 10,
+    code: 'EWS-KUA',
+    title: 'Laporan Early Warning System (EWS) KUA',
+    shortTitle: 'EWS (Early Warning System)',
+    category: 'KUA_PENYULUH',
+    description: 'Layanan laporan dini (Early Warning System) khusus bagi Kantor Urusan Agama (KUA) se-Kabupaten Gowa terkait potensi gangguan kerukunan umat beragama dan dinamika sosial keagamaan.',
+    iconName: 'ShieldAlert',
+    notice: 'Layanan ini merupakan bagian dari pelaporan KUA namun berdiri sendiri terpisah dari menu Laporan KUA. Mohon sesuaikan nama file dokumen laporan dengan bulan dan nama KUA Kecamatan pengirim.',
+    fields: [
+      {
+        id: 'district',
+        label: 'KUA Kecamatan?',
+        type: 'select',
+        options: [...GOWA_DISTRICTS],
+        required: true
+      },
+      {
+        id: 'reportMonth',
+        label: 'Laporan Bulan?',
+        type: 'select',
+        required: true,
+        options: [
+          'Januari', 'Februari', 'Maret', 'April', 'Mei', 'Juni',
+          'Juli', 'Agustus', 'September', 'Oktober', 'November', 'Desember'
+        ]
+      },
+      {
+        id: 'reportYear',
+        label: 'Tahun?',
+        type: 'select',
+        required: true,
+        options: ['2026', '2025', '2024']
+      },
+      {
+        id: 'ewsAlertLevel',
+        label: 'Status / Tingkat Kewaspadaan Wilayah',
+        type: 'select',
+        required: true,
+        options: [
+          'Aman / Kondusif (Nihil Potensi)',
+          'Waspada / Perlu Pemantauan',
+          'Siaga / Potensi Konflik Terdeteksi',
+          'Darurat / Perlu Penanganan Segera'
+        ]
+      },
+      { id: 'applicantName', label: 'Nama Pengirim / Kepala KUA / Petugas', type: 'text', placeholder: 'Nama lengkap pengirim laporan EWS', required: true },
+      { id: 'phone', label: 'No HP / WhatsApp Petugas KUA', type: 'text', placeholder: '081234567890', required: true },
+      {
+        id: 'ewsSummary',
+        label: 'Ringkasan Situasi Wilayah (Opsional)',
+        type: 'textarea',
+        placeholder: 'Tuliskan secara singkat kondisi kerukunan atau deteksi dini potensi persoalan keagamaan di wilayah KUA Anda (jika ada)...',
+        required: false
+      },
+      {
+        id: 'file_bukti_dukung',
+        label: 'Upload Dokumen Laporan EWS KUA',
+        type: 'file',
+        required: true,
+        maxSizeMB: 10,
+        acceptedFormats: '.pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png',
+        helperText: 'Mohon Nama File disesuaikan. Contoh: Laporan EWS Bulan Desember 2026 KUA Kecamatan Somba Opu. Upload 1 file yang didukung: PDF, document, spreadsheet, atau gambar. Maks 10 MB.'
+      }
+    ]
   }
 ];
 
-export const ACTIVE_SERVICE_IDS: number[] = [5, 7, 8, 9];
+export const ACTIVE_SERVICE_IDS: number[] = [5, 7, 8, 10, 9];
 
-export const SERVICES_LIST: ServiceDefinition[] = ALL_SERVICES_LIST.filter(service =>
-  ACTIVE_SERVICE_IDS.includes(service.id)
-);
+export const SERVICES_LIST: ServiceDefinition[] = ACTIVE_SERVICE_IDS
+  .map(id => ALL_SERVICES_LIST.find(service => service.id === id))
+  .filter((service): service is ServiceDefinition => Boolean(service));
 
 export const APP_INFO = {
   name: "MALA'BIRI",

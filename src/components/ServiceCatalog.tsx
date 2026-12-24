@@ -3,7 +3,8 @@ import {
   Landmark, 
   HeartHandshake, 
   FileSpreadsheet, 
-  GraduationCap, 
+  GraduationCap,
+  ShieldAlert,
   Search,
   X,
   LayoutGrid
@@ -44,6 +45,13 @@ const SERVICE_THEMES: Record<string, ServiceTheme> = {
     text: 'text-teal-600',
     icon: <FileSpreadsheet className="w-7 h-7 sm:w-8 sm:h-8 stroke-[1.75]" />,
     shortLabel: 'Laporan KUA'
+  },
+  'EWS-KUA': {
+    bg: 'bg-amber-50/90 hover:bg-amber-100/90',
+    border: 'border border-amber-100/80',
+    text: 'text-amber-600',
+    icon: <ShieldAlert className="w-7 h-7 sm:w-8 sm:h-8 stroke-[1.75]" />,
+    shortLabel: 'EWS (Early Warning System)'
   },
   'EPAI-PENYULUH': {
     bg: 'bg-indigo-50/90 hover:bg-indigo-100/90',
@@ -137,7 +145,7 @@ export const ServiceCatalog: React.FC<ServiceCatalogProps> = ({ onSelectService 
                 </div>
 
                 {/* Judul Layanan Ringkas */}
-                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center leading-tight line-clamp-2 max-w-[92px] sm:max-w-[110px] mt-2.5 group-hover:text-emerald-700 transition-colors">
+                <span className="text-xs sm:text-sm font-medium text-slate-800 text-center leading-tight line-clamp-3 max-w-[108px] sm:max-w-[132px] mt-2.5 group-hover:text-emerald-700 transition-colors">
                   {theme.shortLabel}
                 </span>
               </button>

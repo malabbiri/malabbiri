@@ -167,7 +167,7 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
                 </h1>
 
                 <p className="text-slate-600 text-xs sm:text-sm leading-relaxed">
-                  Seksi Bimbingan Masyarakat Islam Kantor Kementerian Agama Kabupaten Gowa memfasilitasi pengurusan rekomendasi pendirian masjid, rekomendasi BP4, laporan berkala KUA, dan laporan penyuluh agama Islam (e-PAI) secara daring, terukur, dan transparan.
+                  Seksi Bimbingan Masyarakat Islam Kantor Kementerian Agama Kabupaten Gowa memfasilitasi pengurusan rekomendasi pendirian masjid, rekomendasi BP4, laporan berkala KUA, laporan EWS (Early Warning System) KUA, dan laporan penyuluh agama Islam (e-PAI) secara daring, terukur, dan transparan.
                 </p>
 
                 {/* Actions */}
