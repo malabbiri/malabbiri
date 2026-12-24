@@ -202,7 +202,7 @@ export const ALL_SERVICES_LIST: ServiceDefinition[] = [
         label: 'Tahun?',
         type: 'select',
         required: true,
-        options: ['2030', '2029', '2028', '2027', '2026', '2025', '2024']
+        options: ['2030', '2029', '2028', '2027', '2026']
       },
       { id: 'applicantName', label: 'Nama Pengirim / Kepala KUA / Petugas', type: 'text', placeholder: 'Nama lengkap pengirim laporan', required: true },
       { id: 'phone', label: 'No HP / WhatsApp Petugas KUA', type: 'text', placeholder: '081234567890', required: true },
@@ -227,7 +227,7 @@ export const ALL_SERVICES_LIST: ServiceDefinition[] = [
     iconName: 'GraduationCap',
     notice: 'NOTE : Diharuskan menggunakan email masing-masing, bukan email orang lain. Bagi yang belum memiliki NIP silahkan isi dengan tanda ( - ). BATAS AKHIR PENGISIAN LAPORAN BULANAN (e-PAI) YAITU TANGGAL 29 BULAN BERJALAN!',
     fields: [
-      { id: 'reportYear', label: 'Tahun', type: 'select', options: ['2030', '2029', '2028', '2027', '2026', '2025'], required: true },
+      { id: 'reportYear', label: 'Tahun', type: 'select', options: ['2030', '2029', '2028', '2027', '2026'], required: true },
       {
         id: 'reportMonth',
         label: 'Bulan Berjalan',
@@ -305,7 +305,7 @@ export const ALL_SERVICES_LIST: ServiceDefinition[] = [
         label: 'Tahun?',
         type: 'select',
         required: true,
-        options: ['2030', '2029', '2028', '2027', '2026', '2025', '2024']
+        options: ['2030', '2029', '2028', '2027', '2026']
       },
       {
         id: 'ewsAlertLevel',
