@@ -281,7 +281,6 @@ export const ALL_SERVICES_LIST: ServiceDefinition[] = [
     category: 'KUA_PENYULUH',
     description: 'Layanan laporan dini (Early Warning System) khusus bagi Kantor Urusan Agama (KUA) se-Kabupaten Gowa terkait potensi gangguan kerukunan umat beragama dan dinamika sosial keagamaan.',
     iconName: 'ShieldAlert',
-    notice: 'Layanan ini merupakan bagian dari pelaporan KUA namun berdiri sendiri terpisah dari menu Laporan KUA. Mohon sesuaikan nama file dokumen laporan dengan bulan dan nama KUA Kecamatan pengirim.',
     fields: [
       {
         id: 'district',
